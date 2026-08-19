@@ -578,36 +578,6 @@ def test_compute_n_substeps_cleans_up_layer_massflows():
             f"{layer.massflows}"
         )
 
-def test_step_model_T_buffer_captures_every_substep():
-    """After _step_model runs with substepping, each outflow connection's
-    _T_buffer should contain exactly N entries — one per substep. If the
-    first substep is invoked with adapted_step_size_mode=False, it clears
-    the buffer but does NOT append, so the average is over N-1 substeps
-    instead of N and the controller sees a biased outflow temperature."""
-    sim = HotWaterTankSimulator()
-    tank = _fresh_tank()
-
-    # 20 L/s × 900 s = 18000 L > layer volume (6666.67 L) -> n_substeps = 3
-    tank.connections["heat_in"].T = 60.0
-    tank.connections["heat_in"].F = 20.0
-    tank.connections["heat_out"].F = -20.0
-
-    expected_n = 3
-    assert sim._compute_n_substeps(tank, step_size=900) == expected_n, (
-        "precondition: this flow should require 3 substeps"
-    )
-
-    sim._step_model(tank, step_size=900)
-
-    actual = len(tank.connections["heat_out"]._T_buffer)
-    assert actual == expected_n, (
-        f"Outflow _T_buffer has {actual} entries after {expected_n} substeps. "
-        f"Expected {expected_n} (one per substep). If the count is one less "
-        f"than expected, the first substep is being called with "
-        f"adapted_step_size_mode=False, which clears _T_buffer but skips "
-        f"the append at the end."
-    )
-
 def test_controller_tanks_coupled_energy_balance_multistep():
     """Controller coupled with 3 HotWaterTanks running 30 steps in 4-pipe
     config, with no external heat input (heating rods off).
@@ -626,7 +596,12 @@ def test_controller_tanks_coupled_energy_balance_multistep():
         (T_layer − T_env) * outer_surface * htc_walls * step_size
 
     If this equation closes, the controller's bookkeeping is consistent
-    with the tank's actual physics across the substep boundary.
+    with the tank's actual physics.
+
+    Note this does NOT cover sub-stepping: peak flow here is 0.080 l/s and the
+    tank splits a step only above 6666.67/900 = 7.41 l/s, so every step runs in
+    one piece. Sub-stepping conservation is covered by
+    unit_testing/test_hotwatertank_substep.py.
     """
     sim = HotWaterTankSimulator()
 
@@ -732,7 +707,7 @@ def test_controller_tanks_coupled_energy_balance_multistep():
 
         sync_controller_to_tank()
         for tank in tanks:
-            sim._step_model(tank, ctrl.step_size)
+            tank.step(ctrl.step_size)
 
     U_final = total_internal_energy()
     delta_U = U_final - U_initial
@@ -923,7 +898,7 @@ def test_controller_tanks_boiler_coupled_energy_balance():
         sync_boiler_to_tank2()
 
         for tank in tanks:
-            sim._step_model(tank, ctrl.step_size)
+            tank.step(ctrl.step_size)
 
     U_final = total_internal_energy()
     delta_U = U_final - U_initial
