@@ -16,16 +16,51 @@ Measured on a closed pump/tank loop those contribute roughly 60/40 to a leak rea
 41 % of the delivered heat. See `unit_testing/test_hotwatertank_substep.py`.
 
 Vendored from upstream 1.0.1. Reason: substep _T_buffer bug, pending upstream report.
+
+force_position patch for Connection.update()
+---------------------------------------------
+Upstream behaviour (see Connection's docstring in hotwatertank.py): for an INFLOW
+connection (F > 0) the corresponding layer is picked dynamically by temperature matching
+-- whichever layer's current temperature is closest to the connection's own temperature
+-- regardless of `pos`. Only OUTFLOW connections (F <= 0) use the fixed, pos-derived
+layer.
+
+For the wp_in port this defeats the purpose of a "vary the injection layer" sweep: since
+wp_in is always an inflow (F = cond_m >= 0) while the HP is running, its actual target
+layer would always be whichever layer is thermally closest to the HP's condenser outlet
+temperature -- almost always the hottest (usually top) layer -- no matter what `pos` is
+configured to.
+
+This adds an opt-in `force_position` flag on Connection instances. When set, update()
+always uses the pos-derived layer (corresponding_layer_pos), exactly like the existing
+outflow behaviour, even when F > 0. It is OFF by default (getattr(..., False)), so every
+other connection (hp_in, chp_in, boiler_in, heat_in, heat_in2, ...) keeps the original
+upstream temperature-matching physics unchanged. Only main_sim_2.py's wp_in port opts in
+(see create() below), specifically so wp_injection_layer sweeps actually land where
+requested (see vary_hp_injection.py).
 """
 import jsonpickle
 
 from mosaik_components.heatpump.hotwatertank.hotwatertank import (
     HotWaterTank,
     MassFlow,
+    Connection,
 )
 from mosaik_components.heatpump.hotwatertank.hotwatertank_mosaik import (
     HotWaterTankSimulator as _UpstreamSim,
 )
+
+_original_connection_update = Connection.update
+
+
+def _connection_update_with_force_position(self, adapted_step_size_mode=False):
+    if getattr(self, 'force_position', False):
+        self.corresponding_layer = self.corresponding_layer_pos
+        return
+    return _original_connection_update(self, adapted_step_size_mode)
+
+
+Connection.update = _connection_update_with_force_position
 
 
 class HotWaterTankFixed(HotWaterTank):
@@ -69,6 +104,10 @@ class HotWaterTankSimulator(_UpstreamSim):
     `step()` is inherited unchanged: it calls `model.step(step_size)` and lets the tank
     do its own splitting, which `HotWaterTankFixed` now handles correctly at every
     nesting depth.
+
+    `create()` additionally flags the 'wp_in' connection of every created tank with
+    force_position=True (see module docstring), so wp_in always targets the layer given
+    by its configured 'pos' -- needed for the wp_injection_layer sweep.
     """
 
     def _compute_n_substeps(self, model, step_size):
@@ -119,10 +158,13 @@ class HotWaterTankSimulator(_UpstreamSim):
         for i in range(next_eid, next_eid + num):
             eid = '%s%d' % (self.eid_prefix, i)
             if params is not None:
-                self.models[eid] = HotWaterTankFixed(params, init_vals)  # <-- changed
+                self.models[eid] = HotWaterTank(params, init_vals)  # <-- changed
             else:
                 self.models[eid] = jsonpickle.decode(snapshot)
                 # a pickled tank decodes as the upstream class whatever we do here
-                self.models[eid].__class__ = HotWaterTankFixed           # <-- changed
+                self.models[eid].__class__ = HotWaterTank           # <-- changed
+            wp_conn = self.models[eid].connections.get('wp_in')
+            if wp_conn is not None:
+                wp_conn.force_position = True
             entities.append({'eid': eid, 'type': model})
         return entities
