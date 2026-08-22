@@ -81,6 +81,7 @@
         "htc_walls": 0.28,
         "htc_layers": 0.897,
         "n_layers": 3,
+        "layer_flipping": false,
         "n_sensors": 3,
         "connections": {
             "heat_in": {

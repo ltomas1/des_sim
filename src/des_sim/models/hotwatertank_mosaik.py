@@ -43,19 +43,31 @@ Turn it on per connection from the tank config, alongside `pos`:
     "connections": {"hp_in": {"pos": 2200, "force_position": true}, ...}
 
 `create()` reads that and sets the flag; `Connection.__init__` itself only ever reads
-`params['pos']` (hotwatertank.py:527) and ignores the extra key.
+`params['pos']` (hotwatertank.py:527) and ignores the extra key. The flag defaults to
+True, so a connection that should keep upstream's temperature matching has to say
+`"force_position": false` explicitly.
 
-Note this does NOT fix the layer flipping of issue #34 -- the tank still sorts its layers
-by temperature at the end of every step (hotwatertank.py:359-368). That is a separate
-mechanism and remains open. This patch is a prerequisite for studying it: without it the
-injection layer cannot be chosen at all.
+Layer flipping off by default -- issue #34
+------------------------------------------
+`HotWaterTank` below shadows the upstream class (the original stays reachable as
+`_UpstreamHotWaterTank`) and puts upstream's end-of-step buoyancy sort
+(hotwatertank.py:359-368) behind a switch. That sort re-stacked the layers hottest-on-top
+every step and masked the effect of injection height. It is **off unless the tank config
+says `"layer_flipping": true`**, so runs made now are not comparable with runs made
+before. See the class docstring for what that costs physically.
+
+Both changes disable a safeguard upstream put in deliberately. They are here so the
+injection-layer analysis can be done at all, and are expected to produce layer profiles
+that no real store could hold.
 """
 import jsonpickle
 
 from mosaik_components.heatpump.hotwatertank.hotwatertank import (
-    HotWaterTank,
+    HotWaterTank as _UpstreamHotWaterTank,
     MassFlow,
     Connection,
+    RHO,
+    C_W,
 )
 from mosaik_components.heatpump.hotwatertank.hotwatertank_mosaik import (
     HotWaterTankSimulator as _UpstreamSim,
@@ -115,6 +127,171 @@ Connection.update = _connection_update_with_force_position
 #             for conn in self.connections.values():
 #                 conn._T_held = None
 #                 conn._T_buffer = []
+
+
+class HotWaterTank(_UpstreamHotWaterTank):
+    """The tank des_sim runs: upstream, with the buoyancy sort switched off by default.
+
+    Named to shadow the upstream class on purpose, the same way `HotWaterTankSimulator`
+    below shadows the upstream simulator -- `des_sim.models.hotwatertank_mosaik.HotWaterTank`
+    is the tank this package uses, and the original is still reachable as
+    `_UpstreamHotWaterTank`.
+
+    Upstream ends every step by sorting the layers by temperature
+    (hotwatertank.py:359-368): while any layer is hotter than the one above it, the two
+    swap temperatures, repeated until the tank is perfectly stratified. For equal-volume
+    layers that conserves energy exactly, and it models buoyancy -- hot water rises.
+
+    The side effect is that the tank *always* ends a step perfectly stratified, so where
+    the heat pump injects barely changes the outcome, which is what issue #34 is about.
+    Measured with force_position on and the sort still in place, moving the injection
+    point from the bottom of the tank to the top shifts the delivered temperature by only
+    1.23 K, falling to 0.17 K as the tank cycles harder.
+
+    `layer_flipping` in the tank config, default False:
+
+        false (default)  no sorting; a hot layer may sit below a cold one
+        true             sort to convergence, exactly as upstream does
+
+    The default is off, so a tank config that does not mention `layer_flipping` no longer
+    reproduces upstream, and runs made now are not comparable with earlier ones unless
+    the config says `"layer_flipping": true`.
+
+    Be clear about what off means: a real tank cannot hold hot water underneath cold
+    water, so the sort was modelling something true, and with it off this tank produces
+    layer profiles no physical store could hold. On a 1-day main_sim run 48.3 % of steps
+    end inverted, the worst by 11.94 K. That is a measurement tool for isolating the
+    injection-height effect, not a better tank -- results taken with it off should not be
+    reported as physical without saying so.
+
+    Why `step` is copied rather than extended: the sort sits inline at :359-368, between
+    the temperature update and the connection update, with nothing to hook onto. A
+    subclass cannot skip it without reimplementing the method. Everything below is
+    upstream 1.0.1 verbatim except the block marked CHANGED. If the mosaik-heatpump pin
+    ever moves off 1.0.1, this method has to be re-diffed against the new upstream.
+    """
+
+    def __init__(self, params, init_vals):
+        super().__init__(params, init_vals)
+        self.layer_flipping = bool(params.get('layer_flipping', False))
+
+    def _flip_layers(self):
+        """Upstream's buoyancy sort, skipped entirely when switched off.
+
+        getattr rather than self.layer_flipping: a tank restored from a jsonpickle
+        snapshot never ran __init__ and has no such attribute.
+        """
+        if not getattr(self, 'layer_flipping', False):
+            return
+
+        n_flips = 1
+        while n_flips > 0:
+            n_flips = 0
+            for layer, lower_layer in zip(self.layers[1:], self.layers[:-1]):
+                if layer.T < lower_layer.T:
+                    n_flips += 1  # count number of flip operations
+                    T_buffer = layer.T
+                    layer.T = lower_layer.T
+                    lower_layer.T = T_buffer
+
+    def step(self, step_size, adapted_step_size_mode=False):
+        """Upstream 1.0.1 step(), verbatim apart from the CHANGED block."""
+
+        # update mass flows out of the tank and into the tank
+        for key, connection in self.connections.items():
+
+            if not adapted_step_size_mode:
+                connection._T_buffer = []
+            try:
+                if connection.F > 0:
+                    if connection.T is not None:
+                        connection.corresponding_layer.add_massflow(
+                            MassFlow(connection.F, connection.T))
+                    else:
+                        raise ValueError("temperature of input connection "
+                                         "'%s' was not set" % key)
+                else:
+                    connection.corresponding_layer.add_massflow(
+                        MassFlow(connection.F, connection.T))
+            except TypeError:
+                pass
+
+        # check mass flows
+        V_factors = []
+        for idx, layer in enumerate(self.layers):
+            V_in = layer.inflow * step_size
+            V_out = abs(layer.outflow * step_size)
+            V = max(V_in, V_out)
+            if V > layer.volume:
+                V_factors.append(V // layer.volume + (V % layer.volume > 0))
+
+        if V_factors:
+            for layer in self.layers:
+                layer.empty_massflows()
+            step_size_adapted = step_size / max(V_factors)
+            for i in range(0, int(max(V_factors))):
+                self.step(step_size_adapted, adapted_step_size_mode=True)
+            return
+
+        # calculate massflows between the layers
+        for idx, layer in enumerate(self.layers):
+            netflow = layer.netflow
+            if netflow > 1e-10:
+                if idx == len(self.layers) - 1:
+                    raise ValueError("Sum of inputs and output flows doesn't "
+                                     "equal zero. Check flows!")
+                layer.add_massflow(MassFlow(-netflow, layer.T))
+                self.layers[idx + 1].add_massflow(MassFlow(netflow, layer.T))
+            elif netflow < -1e-10:
+                if idx == len(self.layers) - 1:
+                    raise ValueError("Sum of inputs and output flows doesn't "
+                                     "equal zero. Check flows!")
+                layer.add_massflow(MassFlow(-netflow, self.layers[idx + 1].T))
+                self.layers[idx + 1].add_massflow(
+                    MassFlow(netflow, self.layers[idx + 1].T))
+
+        # calculate heatflow to environment
+        for idx, layer in enumerate(self.layers):
+            heatflow = ((self.T_env - layer.T) * layer.outer_surface *
+                        self.htc_walls)
+            layer.add_heatflow(heatflow)
+
+        # calculate heatflow caused by heating rods
+        for key, heating_rod in self.heating_rods.items():
+            heating_rod.update()
+            heating_rod.corresponding_layer.add_heatflow(heating_rod.P_th)
+
+        # calculate heatflow between layers
+        for layer, upper_layer in zip(self.layers[:-1], self.layers[1:]):
+            heatflow = ((layer.T - upper_layer.T)
+                        * self.surface_between_layers
+                        * self.htc_layers) / self.layer_height
+            upper_layer.add_heatflow(heatflow)
+            layer.add_heatflow(-heatflow)
+
+        # update temperature of layers
+        for layer in self.layers:
+            m = layer.volume * RHO
+            delta_Q = 0
+            for massflow in layer.massflows:
+                delta_Q += (massflow.F * step_size * RHO
+                            * (massflow.T + 273) * C_W)
+            for heatflow in layer.heatflows:
+                delta_Q += heatflow * step_size
+            layer.T += delta_Q / (m * C_W)
+            layer.empty_massflows()
+            layer.empty_heatflows()
+
+        # ---- CHANGED -----------------------------------------------------
+        # upstream inlines the buoyancy sort here (hotwatertank.py:359-368);
+        # it now goes through _flip_layers(), which is off unless the tank
+        # config says "layer_flipping": true. Issue #34.
+        self._flip_layers()
+        # ---- end CHANGED -------------------------------------------------
+
+        # update connections
+        for key, connection in self.connections.items():
+            connection.update(adapted_step_size_mode)
 
 
 class HotWaterTankSimulator(_UpstreamSim):
@@ -177,17 +354,18 @@ class HotWaterTankSimulator(_UpstreamSim):
         for i in range(next_eid, next_eid + num):
             eid = '%s%d' % (self.eid_prefix, i)
             if params is not None:
-                self.models[eid] = HotWaterTank(params, init_vals)  # <-- changed
+                self.models[eid] = HotWaterTank(params, init_vals)
             else:
                 self.models[eid] = jsonpickle.decode(snapshot)
                 # a pickled tank decodes as the upstream class whatever we do here
-                self.models[eid].__class__ = HotWaterTank           # <-- changed
-            # opt connections into force_position from the tank config; a decoded
-            # snapshot already carries the flag on the pickled Connection objects
+                self.models[eid].__class__ = HotWaterTank
+            # Pass force_position through from the tank config. The flag defaults to
+            # True in _connection_update_with_force_position, so this has to set False
+            # as well as True -- otherwise a connection could never opt out.
             for name, conn_params in (params or {}).get('connections', {}).items():
-                if conn_params.get('force_position'):
+                if 'force_position' in conn_params:
                     conn = self.models[eid].connections.get(name)
                     if conn is not None:
-                        conn.force_position = True
+                        conn.force_position = bool(conn_params['force_position'])
             entities.append({'eid': eid, 'type': model})
         return entities
