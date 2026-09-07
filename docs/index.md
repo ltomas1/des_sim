@@ -11,6 +11,7 @@ System-level behavior depends on how those blocks are combined and connected in 
 ## Model configuration guides
 
 - Controller — [controller.md](controller.md)
+- Hot Water Tank — [hotwatertank.md](hotwatertank.md)
 - Gas Boiler — [gasboiler.md](gasboiler.md)
 - CHP — [chp.md](chp.md)
 - PV — [pv.md](pv.md)
