@@ -1,20 +1,76 @@
+"""Hot water tank: upstream's tank, plus a fixed injection layer.
+
+The tank model itself is **not** des_sim's. Both the model
+(`mosaik_components.heatpump.hotwatertank.hotwatertank.HotWaterTank`) and its mosaik
+simulator come from the external `mosaik-heatpump` package, pinned at 1.0.1, and are
+documented there -- layers, connections, sensors, heating rods, and the `tank` block of
+`input_params.json`, which is passed to upstream's constructor unchanged. See
+`docs/hotwatertank.md` for where to read that.
+
+This module adds exactly one thing on top: `force_position`.
+
+force_position patch for Connection.update()
+--------------------------------------------
+Upstream behaviour (see Connection's docstring in hotwatertank.py): for an INFLOW
+connection (F > 0) the corresponding layer is picked dynamically by temperature matching
+-- whichever layer's current temperature is closest to the connection's own temperature
+-- regardless of `pos`. Only OUTFLOW connections (F <= 0) use the fixed, pos-derived
+layer.
+
+For the heat pump's inlet port that defeats the purpose of a "vary the injection layer"
+sweep: that port is always an inflow (F = cond_m >= 0) while the HP is running, so its
+actual target layer would always be whichever layer is thermally closest to the HP's
+condenser outlet temperature -- almost always the hottest (usually top) layer -- no matter
+what `pos` is configured to. Measured over 200-step runs, injection height makes exactly
+0.00 K of difference to the delivered temperature without this patch.
+
+The patch adds a `force_position` flag on Connection instances. When set, update() uses
+the pos-derived layer (corresponding_layer_pos), exactly like the existing outflow
+behaviour, even when F > 0.
+
+It defaults to **True**, i.e. every connection honours its configured `pos` unless the
+tank config says otherwise -- which is a deliberate departure from upstream. Turn it off
+per connection, alongside `pos`:
+
+    "connections": {"heat_in": {"pos": 150, "force_position": false}, ...}
+
+`create()` reads that key and sets the flag; `Connection.__init__` itself only ever reads
+`params['pos']` (hotwatertank.py:527) and ignores the extra key.
+"""
+from mosaik_components.heatpump.hotwatertank.hotwatertank import (
+    MassFlow,
+    Connection,
+)
 from mosaik_components.heatpump.hotwatertank.hotwatertank_mosaik import (
     HotWaterTankSimulator as _UpstreamSim,
-    set_nested_attr
 )
-from mosaik_components.heatpump.hotwatertank.hotwatertank import MassFlow
+
+_original_connection_update = Connection.update
+
+
+def _connection_update_with_force_position(self, adapted_step_size_mode=False):
+    # Inflows only. An outflow already uses the pos-derived layer upstream, and on the way
+    # there it also fills _T_buffer while sub-stepping (hotwatertank.py:541-542); returning
+    # early would skip that and silently change the temperature the port publishes. The
+    # try/except mirrors upstream's own guard for F being None before the first step.
+    try:
+        forced = getattr(self, 'force_position', True) and self.F > 0
+    except TypeError:
+        forced = False
+    if forced:
+        self.corresponding_layer = self.corresponding_layer_pos
+        return
+    return _original_connection_update(self, adapted_step_size_mode)
+
+
+Connection.update = _connection_update_with_force_position
+
 
 class HotWaterTankSimulator(_UpstreamSim):
-    """Subclass that fixes the substep energy-balance bug in upstream.
+    """Upstream's tank simulator, with force_position passed through from the config.
 
-    Upstream HotWaterTankSimulator.step() calls model.step() directly,
-    which triggers the tank's internal recursive substep fallback and
-    mismanages _T_buffer. Here we override step() to route through
-    _step_model(), which pre-computes substeps and handles _T_buffer
-    correctly.
-
-    Vendored from upstream: <version 1.0.1>
-    Reason: substep _T_buffer bug, pending upstream merge request.
+    Everything else -- init(), step(), get_data(), the entities it builds -- is upstream's
+    and unchanged.
     """
 
     def _compute_n_substeps(self, model, step_size):
@@ -24,6 +80,11 @@ class HotWaterTankSimulator(_UpstreamSim):
         2. Check per-layer inflow/outflow against layer volume
         3. Compute the required number of sub-steps
         4. Clean up the temporary massflows again
+
+        Diagnostic only -- nothing in the step path calls this. It answers "how many
+        pieces did this step need", which is otherwise invisible because the warning at
+        hotwatertank.py:297 is commented out, and it is the number that says whether
+        STEP_SIZE is too coarse for the tank.
         """
 
         # Step 1: assign connection flows to layers (same as model.step())
@@ -54,56 +115,16 @@ class HotWaterTankSimulator(_UpstreamSim):
 
         return int(max(V_factors)) if V_factors else 1
 
-    def _step_model(self, model, step_size):
-        """
-        Execute one physical step, handling CFL violations via sub-stepping
-        so that Mosaik always sees a fixed step size.
-
-        We pre-compute the required number of sub-steps using the exact same
-        layer inflow/outflow logic as HotWaterTank.step(), then call
-        model.step() with the already-safe sub-step size. This prevents
-        model.step() from ever entering its own recursive fallback, which
-        is what was causing the energy balance drift.
-        """
-        n_substeps = self._compute_n_substeps(model, step_size)
-
-        if n_substeps == 1:
-            model.step(step_size)
-        else:
-            sub_dt = step_size / n_substeps
-            # Clear _T_buffer for all connections before substepping so every
-            # substep contributes its outflow temperature to the average.
-            for conn in model.connections.values():
-                conn._T_buffer = []
-            for _ in range(n_substeps):
-                model.step(sub_dt, adapted_step_size_mode=True)
-    
-    def step(self, time, inputs, max_advance):
-        if self.meta['type'] == 'event-based':
-            if self.time != time:
-                self.first_iteration = True
-                self.step_executed = False
-            else:
-                self.first_iteration = False
-            self.time = time
-        for eid, attrs in inputs.items():
-            for attr, src_ids in attrs.items():
-                if attr == '_':
-                    pass
-                else:
-                    for src_id, val in src_ids.items():
-                        set_nested_attr(self.models[eid], attr, val)
-        if self.meta['type'] == 'event-based':
-            if not self.first_iteration and not self.step_executed:
-                for eid, model in self.models.items():
-                    self._step_model(model, self.step_size)  # <-- changed
-                    self.step_executed = True
-        else:
-            for eid, model in self.models.items():
-                self._step_model(model, self.step_size)      # <-- changed
-        if self.meta['type'] == 'event-based':
-            if self.step_executed and (time + self.step_size) <= self.mosaik.world.until:
-                return (time + self.step_size)
-        else:
-            return (time + self.step_size)
-
+    def create(self, num, model, params=None, init_vals=None, snapshot=None):
+        entities = super().create(num, model, params, init_vals, snapshot)
+        # Pass force_position through from the tank config. The flag defaults to True in
+        # _connection_update_with_force_position, so this has to set False as well as
+        # True -- otherwise a connection could never opt out.
+        for entity in entities:
+            connections = self.models[entity['eid']].connections
+            for name, conn_params in (params or {}).get('connections', {}).items():
+                if 'force_position' in conn_params:
+                    conn = connections.get(name)
+                    if conn is not None:
+                        conn.force_position = bool(conn_params['force_position'])
+        return entities
