@@ -36,8 +36,48 @@ per connection, alongside `pos`:
 
 `create()` reads that key and sets the flag; `Connection.__init__` itself only ever reads
 `params['pos']` (hotwatertank.py:527) and ignores the extra key.
+
+merge_layers
+------------
+On by default, a deliberate departure from upstream. Turn it off in the `tank` block:
+
+    "tank": {"n_layers": 3, "merge_layers": false, ...}
+
+Upstream subdivides a step whenever more water crosses a layer than that layer holds
+(hotwatertank.py:286-306), because past that point the layer is fully displaced partway
+through the step and the outflow is still being charged at the temperature it started
+with. Subdividing keeps the tank's interior right, but the tank still reports only one
+outlet temperature per step, so the error moves to the mosaik boundary instead of going
+away.
+
+The same rule can be satisfied from the other side: leave the step alone and make the
+layers bigger. With `merge_layers` the tank re-grids onto however few equal-volume layers
+it takes to fit the step's flow, and stays there until a step needs a different number.
+Fewer layers means less stratification detail, so it coarsens as little as it can -- nine
+layers may only need to drop to three, and one layer is a last resort. A tank whose flow
+exceeds its *entire* volume in one step cannot be helped this way and will still
+subdivide.
+
+Cells are equal slices of the vessel rather than whole layers grouped together, so a
+layer straddling a cell boundary has its volume shared between the two. That keeps every
+cell the same size, which the temperature flip at :359-368 depends on -- it repairs an
+inverted tank by exchanging two layers' temperatures, which only moves the right amount
+of energy when both hold equal mass.
+
+**Re-gridding conserves energy exactly; what it costs is resolution**, and that cost is
+invisible to an energy balance, because mixing conserves energy and merely puts it in the
+wrong place. A run that balances is therefore NOT evidence that merging was harmless.
+Judge it against the same configuration at a smaller STEP_SIZE.
+
+**Between steps the tank may hold fewer than its configured layers.** META is fixed at
+`create()` and per-layer temperatures are not exported, so mosaik and the CSV are
+unaffected, but anything reading `layers` or `T_layers` directly sees the current grid.
 """
+import math
+
 from mosaik_components.heatpump.hotwatertank.hotwatertank import (
+    HotWaterTank as _UpstreamTank,
+    Layer,
     MassFlow,
     Connection,
 )
@@ -64,6 +104,179 @@ def _connection_update_with_force_position(self, adapted_step_size_mode=False):
 
 
 Connection.update = _connection_update_with_force_position
+
+
+class HotWaterTank(_UpstreamTank):
+    """Upstream's tank, able to run on fewer, larger layers when a step needs it.
+
+    The layer count is a numerical grid, not a property of the vessel. Upstream's
+    stability rule ties that grid to the step size -- no more water may cross a layer in
+    one step than the layer holds -- so when the rule is about to break, this coarsens
+    the grid instead of subdividing the step.
+
+    Subclasses the *model* rather than the simulator: upstream's step recurses through
+    `self.step` (hotwatertank.py:305) and an inlet can move to another layer mid-piece
+    (:537-553) and trigger a nested subdivision, neither of which a simulator-level
+    wrapper can see.
+    """
+
+    # The configured grid, kept so the tank can always be restored to it. Set on the
+    # first reshape rather than in __init__, because instances are re-classed after
+    # upstream has already built them.
+    _full_layers = None
+    _full_layer_height = None
+    _full_bindings = None
+
+    @staticmethod
+    def _remap(src, dst):
+        """Carry temperatures from one grid onto another covering the same span.
+
+        The vessel is a cylinder, so overlap in height is overlap in volume: weighting
+        each source layer by how much of it falls inside the target gives a
+        volume-weighted mean, which conserves energy whichever way it is applied. Layers
+        straddling a boundary are divided in proportion, which is what allows a target
+        grid of any size while keeping its cells equal.
+
+        Lossless in energy, lossy in detail: structure finer than the target grid is
+        averaged away and cannot be recovered by remapping back.
+        """
+        for cell in dst:
+            weighted = span = 0.0
+            for layer in src:
+                overlap = min(cell.top, layer.top) - max(cell.bottom, layer.bottom)
+                if overlap > 0:
+                    weighted += layer.T * overlap
+                    span += overlap
+            cell.T = weighted / span
+
+    def _cell_count(self, step_size):
+        """The finest grid this step's flows will fit on, from the configured count down
+        to one. Finest wins, so the tank gives up no more stratification than it must.
+
+        A candidate grid fits when no cell takes on, or gives up, more water in the step
+        than it holds -- upstream's own rule at :285-296, asked of a hypothetical grid
+        rather than the current one.
+
+        Two details keep it stable. It is always asked about the *configured* layers, not
+        the grid currently in use, so a tank that has coarsened can return to full
+        resolution once the flows drop. And pipes are placed by `pos`, which is fixed to
+        the vessel and unaffected by re-gridding; that matches how upstream assigns them
+        for any connection honouring force_position, which is every connection by default.
+        """
+        placed = []
+        for connection in self.connections.values():
+            try:
+                if connection.F is None:
+                    continue
+            except TypeError:
+                continue
+            placed.append((connection.pos, connection.F))
+        full = self._full_layers if self._full_layers is not None else self.layers
+        n = len(full)
+        volume = sum(layer.volume for layer in full)
+        for k in range(n, 0, -1):
+            inflow, outflow = [0.0] * k, [0.0] * k
+            for pos, flow in placed:
+                j = min(int(pos * k / self.height), k - 1)
+                if flow > 0:
+                    inflow[j] += flow
+                else:
+                    outflow[j] -= flow
+            if all(max(inflow[j], outflow[j]) * step_size <= volume / k
+                   for j in range(k)):
+                return k
+        return 1
+
+    def _layer_bindings(self):
+        """Every Layer reference living outside `self.layers`.
+
+        Connections, sensors and heating rods each hold a direct reference to the layer
+        they sit on, bound once when the tank is built (:525-535, :498-505, :617-620) and
+        never refreshed afterwards. Replacing the grid therefore means re-pointing all of
+        them by hand, or they keep addressing objects the tank no longer updates.
+        """
+        for conn in self.connections.values():
+            yield conn, 'corresponding_layer'
+            yield conn, 'corresponding_layer_pos'
+        for sensor in self.sensors.values():
+            yield sensor, 'corresponding_layer'
+        for rod in self.heating_rods.values():
+            yield rod, 'corresponding_layer'
+
+    def _capture_full(self):
+        """Remember the configured layers and everything pointing at them, once, while
+        the tank is still at full resolution."""
+        self._full_layers = self.layers
+        self._full_layer_height = self.layer_height
+        self._full_bindings = [(o, a, getattr(o, a, None))
+                               for o, a in self._layer_bindings()]
+
+    def _reshape(self, k):
+        """Move the tank onto a grid of k equal cells, from whatever grid it is on now.
+
+        Called only when the required cell count changes, never routinely, because
+        re-gridding is not reversible. A cell boundary inside a layer blends that layer's
+        halves, so going out to k and back again returns a flatter profile than it
+        started with. Repeating that every step compounds it: the stratification erodes
+        toward uniform on bookkeeping alone, with no flow involved.
+
+        There is a second, larger cost to re-gridding routinely. The tank publishes its
+        outlet temperature at the end of a step and charges its outflow against that same
+        layer at the start of the next; those agree only while the grid holds still.
+        Re-grid in between and the two are different averages of the same water, and the
+        difference is heat neither the tank nor its consumer accounts for.
+
+        Holding the grid between steps removes both. Within a run of steps on one grid
+        the tank is simply a k-layer tank, publishing and booking against the same cells
+        as any other, and only the transitions cost anything.
+
+        Bindings are re-derived from the configured layer each object was built on rather
+        than from the cell it currently occupies, so repeated reshapes cannot drift.
+        """
+        if len(self.layers) == k:
+            return
+        if self._full_layers is None:
+            self._capture_full()
+        height = self.height
+        if k == len(self._full_layers):
+            self._remap(self.layers, self._full_layers)
+            self.layers = self._full_layers
+            self.layer_height = self._full_layer_height
+            for obj, attr, value in self._full_bindings:
+                setattr(obj, attr, value)
+        else:
+            cells = [Layer({
+                'T': 0.0,
+                'bottom': j * height / k,
+                'top': (j + 1) * height / k,
+                'diameter': 2e3 * (self.surface_between_layers / math.pi) ** 0.5,
+                # How many of the vessel's two ends this cell closes off. Upstream tests
+                # `idx == 0 or idx == n-1` and multiplies the cap area by the result
+                # (:452-457), which counts a single cell as one end rather than two and
+                # would quietly shrink the tank's heat-loss area. Counting each end
+                # separately keeps the total surface the same on every grid.
+                'bottom_top': (j == 0) + (j == k - 1),
+            }) for j in range(k)]
+            self._remap(self.layers, cells)
+            self.layers = cells
+            # sets the distance conduction crosses between neighbouring cells (mm -> m)
+            self.layer_height = height / k / 1000
+            for obj, attr, value in self._full_bindings:
+                if value is not None:
+                    mid = (value.bottom + value.top) / 2
+                    setattr(obj, attr, cells[min(int(mid * k / height), k - 1)])
+        for conn in self.connections.values():
+            conn.layers = self.layers
+            conn.update()
+
+    def step(self, step_size, adapted_step_size_mode=False):
+        # Only the outermost call chooses the grid. Upstream re-enters this method for
+        # each piece when it subdivides a step, and those pieces must run on the grid
+        # already in place rather than picking one of their own.
+        if adapted_step_size_mode:
+            return super().step(step_size, adapted_step_size_mode)
+        self._reshape(self._cell_count(step_size))
+        return super().step(step_size, adapted_step_size_mode)
 
 
 class HotWaterTankSimulator(_UpstreamSim):
@@ -117,6 +330,13 @@ class HotWaterTankSimulator(_UpstreamSim):
 
     def create(self, num, model, params=None, init_vals=None, snapshot=None):
         entities = super().create(num, model, params, init_vals, snapshot)
+        # Re-class the tanks upstream just built so they can coarsen their grid. Only the
+        # step path differs and it holds no state across steps, so nothing needs carrying
+        # over from __init__. On by default; set "merge_layers": false to get upstream's
+        # behaviour of subdividing the step instead.
+        if (params or {}).get('merge_layers', True):
+            for entity in entities:
+                self.models[entity['eid']].__class__ = HotWaterTank
         # Pass force_position through from the tank config. The flag defaults to True in
         # _connection_update_with_force_position, so this has to set False as well as
         # True -- otherwise a connection could never opt out.

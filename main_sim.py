@@ -251,17 +251,17 @@ def run_DES(params, collect=True, plot_graph=False):
     world.connect(hwts0[0], csv_writer, 'sensor_00.T', 'sensor_01.T', 'sensor_02.T', 
                 'heat_out.T', 'heat_out.F', 'hp_in.T', 'hp_in.F', 'hp_out.T',
                 'hp_out.F', 'heat_in.T', 'heat_in.F','heat_out2.F', 'heat_out2.T',
-                'T_mean', 'hr_1.P_th')
+                'T_mean', 'hr_1.P_th', 'mass')
 
     world.connect(hwts1[0], csv_writer, 'sensor_00.T', 'sensor_01.T', 'sensor_02.T', 
                 'heat_out.T', 'heat_out.F', 'hp_in.T', 'hp_in.F', 'hp_out.T',
                 'hp_out.F', 'heat_in.T', 'heat_in.F', 'heat_out2.F', 'heat_out2.T',
-                'T_mean', 'hr_1.P_th')
+                'T_mean', 'hr_1.P_th', 'mass')
 
     world.connect(hwts2[0], csv_writer, 'sensor_00.T', 'sensor_01.T', 'sensor_02.T', 
                 'heat_out.T', 'heat_out.F', 'hp_in.T', 'hp_in.F', 'hp_out.T',
                 'hp_out.F', 'heat_in.T', 'heat_in.F',
-                'T_mean', 'hr_1.P_th', 'heat_out2.F', 'heat_out2.T')
+                'T_mean', 'hr_1.P_th', 'heat_out2.F', 'heat_out2.T', 'mass')
 
     world.connect(chp[0], csv_writer,  'P_th', 'mdot', 'mdot_neg', 'temp_in', 'Q_demand', 'temp_out',
                     'P_el', 'uptime'

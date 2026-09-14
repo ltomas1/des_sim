@@ -68,6 +68,7 @@ TANK_SUFFIX_TRANSLATIONS: Dict[str, str] = {
     "heat_in.F": "heatin_F",
     "T_mean": "Tmean",
     "hr_1.P_th": "hr1_P_th",
+    "mass": "mass",
 }
 
 THERMAL_COLOR_MAP: Dict[str, str] = {
@@ -82,6 +83,9 @@ THERMAL_COLOR_MAP: Dict[str, str] = {
     "SH": "rgba(109, 0, 250, 0.7)",
     "DHN": "rgba(109, 0, 255, 0.7)",
     "Storage Loss": "rgba(130, 0, 3, 0.56)",
+    "Standing Losses": "rgba(130, 0, 3, 0.56)",
+    "Balance Error": "rgba(120, 120, 120, 0.65)",
+    "Unexplained Gain": "rgba(120, 120, 120, 0.65)",
     "Battery": "rgba(75, 0, 130, 0.7)",
 }
 
@@ -106,6 +110,9 @@ GENERIC_ENERGY_SANKEY_NODE_CONFIG: Dict[str, Tuple[float, float, str]] = {
     "Heating Rods": (1, 0.7, "magenta"),
     "Heating": (1, 0.8, "aqua"),
     "Heat Deficit": (1, 0.9, "crimson"),
+    # Only drawn when the tank appears to CREATE heat, i.e. a negative balance error.
+    # A Sankey has no negative arrow, so the sign becomes a direction.
+    "Unexplained Gain": (1, 0.97, "rgba(90, 90, 90, 0.85)"),
     # --- Layer 2: Storage (Middle-Right) ---
     "Buffer Tank": (2, 0.35, "rgba(0, 0, 189, 0.8)"),
     "DCH" : (2, 0.65, "rgba(75, 0, 130, 0.7)"),
@@ -114,6 +121,8 @@ GENERIC_ENERGY_SANKEY_NODE_CONFIG: Dict[str, Tuple[float, float, str]] = {
     "SH": (3, 0.35, "thistle"),
     "DHN": (3, 0.6, "green"),
     "Storage Loss": (3, 0.55, "rgba(69, 0, 0, 0.76)"),
+    "Standing Losses": (3, 0.5, "rgba(69, 0, 0, 0.76)"),
+    "Balance Error": (3, 0.78, "rgba(90, 90, 90, 0.85)"),
     "Grid Feed-In": (3, 0.65, "rgba(0, 168, 0, 0.5)"),
     "Household Electricity": (3, 0.9, "yellow"),
 }
@@ -152,6 +161,7 @@ def prepare_visu(
     step_size: Optional[float] = None,
     verbose: bool = False,
     dict_input: Optional[Dict[str, Any]] = None,
+    tank_volume: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Prepare all data structures that `visu.ipynb` expects.
 
@@ -163,6 +173,12 @@ def prepare_visu(
     - Stage 2: load raw inputs (DES, demand, params)
     - Stage 3: prepare frames (translate columns, coerce numeric, monthly)
     - Stage 4: compute outputs (energies + electrical/thermal Sankey links)
+
+    `tank_volume` is the volume of ONE tank in litres. It is only consulted for runs
+    that did not log the tank's own `mass`, which is the authoritative source and is
+    preferred whenever the column is present. Pass it for older outputs whose params
+    file describes a different tank than the run used -- stored energy and standing
+    losses both scale with this, so a wrong value makes them wrong silently.
     """
 
     # Stage 1: resolve paths + validate
@@ -174,6 +190,11 @@ def prepare_visu(
     )
 
     loaded = _stage2_load_inputs(paths, dict_input=dict_input)
+
+    if tank_volume is not None:
+        # The params file describes a tank; the run may have used a different one.
+        # Applied here so every downstream consumer of params["tank"]["volume"] agrees.
+        loaded["params"].setdefault("tank", {})["volume"] = float(tank_volume)
 
     # Stage 3: prepare frames
     prepared = _stage3_prepare_frames(loaded)
@@ -574,6 +595,7 @@ def _print_run_report(
         "heat_supply",
         "heat_demand",
         "ideal_supply",
+        "standing_losses",
         "total_supply",
         "battery_charge",
         "battery_discharge",
@@ -602,9 +624,9 @@ def _compute_storage_energies(
     params_hwt: Dict[str, Any],
     params_ctrl: Dict[str, Any],
     init_vals_tanks: Dict[str, Any],
+    tank_volume: float,
 ) -> Tuple[float, float]:
-    # Use values from the loaded JSON params (safer than relying on main_sim)
-    volume = params_hwt["volume"]
+    volume = tank_volume
     cp_water = CP_WATER_J_PER_KG_K  # J/kg*K
     ref_temp = 20 # °C
 
@@ -630,6 +652,49 @@ def _compute_storage_energies(
     return init_energy, end_energy
 
 
+def _compute_standing_losses(
+    df: pd.DataFrame,
+    *,
+    params_hwt: Dict[str, Any],
+    tank_volume: float,
+    step_size: float,
+) -> float:
+    """Heat the tanks shed to the room around them, in Wh over the run.
+
+    `htc_walls * outer_surface * (T_mean - T_env)`, summed over every tank and every
+    step. Recomputed from the geometry the tank model builds for itself
+    (hotwatertank.py:152-158 for the diameter, :452-457 for a layer's surface) because
+    the tank never logs this -- it applies the loss layer by layer and only publishes
+    temperatures.
+
+    This is the one genuinely physical loss at the tank. Everything else that fails to
+    come out the other side is a balance error, and separating the two is the whole
+    point: on a big store the standing loss dominates and is real, on a small one it is
+    a rounding error next to a balance that does not close.
+
+    Returns 0.0 if the params or the T_mean columns are missing, which leaves the heat
+    in the balance error rather than inventing a number for it.
+    """
+    tmean_cols = [c for c in df.columns if c.endswith("_Tmean")]
+    if not tmean_cols or not tank_volume:
+        return 0.0
+    try:
+        height = float(params_hwt["height"])      # mm
+        htc_walls = float(params_hwt["htc_walls"])
+        t_env = float(params_hwt["T_env"])
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+    diameter = (tank_volume * 1e6 / (np.pi * height)) ** 0.5 * 2             # mm
+    surface = (np.pi * diameter / 1e3 * height / 1e3                         # shell
+               + 2 * np.pi * (diameter / 2e3) ** 2)                          # both ends
+    watts = sum(
+        htc_walls * surface * float(np.nansum(df[col].values - t_env))
+        for col in tmean_cols
+    )
+    return watts * step_size / SECONDS_PER_HOUR
+
+
 def _get_energy(col_series: pd.Series, *, step_size: float) -> float:
     # Helper function
     # Sums power (Watts) * time (hours) = Energy (Wh)
@@ -644,11 +709,25 @@ def _compute_energies(df: pd.DataFrame, *, params: Dict[str, Any], step_size: fl
     params_chp = params.get("chp") or {}
     params_boiler = params.get("boiler") or {}
 
+    # One tank volume for everything below, so stored energy and standing losses cannot
+    # disagree about the vessel. The tank publishes its own mass -- kilograms, and for
+    # water numerically litres -- so a run that logs it describes its own geometry and is
+    # believed over the params file. That matters because a parameter sweep sizes the
+    # store per configuration and never writes the size back to disk, leaving the file
+    # describing some other tank; the symptom is standing losses identical across runs.
+    tank_volume = float(params_hwt.get("volume") or 0.0)
+    for col in (c for c in df.columns if c.endswith("_mass")):
+        logged = pd.to_numeric(df[col], errors="coerce").dropna()
+        if not logged.empty and float(logged.iloc[0]) > 0:
+            tank_volume = float(logged.iloc[0])
+            break
+
     init_energy, end_energy = _compute_storage_energies(
         df,
         params_hwt=params_hwt,
         params_ctrl=params_ctrl,
         init_vals_tanks=init_vals_tanks,
+        tank_volume=tank_volume,
     )
 
     # Define Efficiencies (taken from input params dict)
@@ -730,6 +809,10 @@ def _compute_energies(df: pd.DataFrame, *, params: Dict[str, Any], step_size: fl
 
     if "IdealHrodsum" in df.columns:
         energies["ideal_supply"] = _get_energy(df["IdealHrodsum"], step_size=step_size)
+
+    energies["standing_losses"] = _compute_standing_losses(
+        df, params_hwt=params_hwt, tank_volume=tank_volume, step_size=step_size
+    )
 
     if "Battery_P_el_in" in df.columns:
         energies["battery_charge"] = _get_energy(df["Battery_P_el_in"], step_size=step_size)
@@ -873,8 +956,23 @@ def _build_thermal_links(
         # Multiply by 0.98 to show the actual thermal energy delivered to DHW
         thermal_links["DCH:DHW"] = [energies["dch_power"] * 0.98, color_map["Heating Rods"]]
 
-    # --- THE GENERIC LOSS CALCULATION ---
-    # Loss = (Inputs + Init_Storage) - (Outputs + Final_Storage)
+    # --- CLOSING THE TANK ---
+    # (Inputs + Init_Storage) has to equal (Outputs + Final_Storage). Whatever is left
+    # over used to be drawn as a single "Storage Loss", which read as physics and was
+    # not: on a 15 m3 store it was ~80% heat that never existed. It is split in two.
+    #
+    # Standing Losses  -- real heat, leaving through the tank wall into the room.
+    # Balance Error    -- heat that entered and has no destination at all. Not a loss,
+    #                     a failure of the model to conserve. The usual cause is the
+    #                     tank sub-stepping (hotwatertank.py:286-306) and reporting one
+    #                     outlet temperature per step that does not match what it
+    #                     actually booked.
+    standing_losses = float(energies.get("standing_losses", 0.0) or 0.0)
+    if standing_losses > 0:
+        thermal_links["Buffer Tank:Standing Losses"] = [
+            standing_losses, color_map["Standing Losses"]
+        ]
+
     total_input_energy = 0.0
     for key, val in thermal_links.items():
         if key.endswith(":Buffer Tank"):
@@ -887,10 +985,20 @@ def _build_thermal_links(
             total_output_energy += val[0]
     total_output_energy += end_energy
 
-    energy_loss = total_input_energy - total_output_energy
+    balance_error = total_input_energy - total_output_energy
 
-    if energy_loss > 0:
-        thermal_links["Buffer Tank:Storage Loss"] = [energy_loss, color_map["Storage Loss"]]
+    if balance_error > 0:
+        thermal_links["Buffer Tank:Balance Error"] = [
+            balance_error, color_map["Balance Error"]
+        ]
+    elif balance_error < 0:
+        # The tank appears to have created heat. A Sankey cannot draw a negative arrow,
+        # so the sign becomes a direction and it enters from the left instead of being
+        # dropped, which is what used to happen -- and a tank running as a heat *source*
+        # is the more alarming of the two failures, not the one worth hiding.
+        thermal_links["Unexplained Gain:Buffer Tank"] = [
+            -balance_error, color_map["Unexplained Gain"]
+        ]
 
     return thermal_links
 
