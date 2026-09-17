@@ -230,8 +230,12 @@ class HotWaterTank(_UpstreamTank):
         the tank is simply a k-layer tank, publishing and booking against the same cells
         as any other, and only the transitions cost anything.
 
-        Bindings are re-derived from the configured layer each object was built on rather
-        than from the cell it currently occupies, so repeated reshapes cannot drift.
+        Bindings are re-derived from each object's own `pos` -- the height it sits at on
+        the vessel, which no re-grid can change -- rather than from the cell it currently
+        occupies, so repeated reshapes cannot drift. For equal cells that reproduces
+        upstream's own placement rule, `bottom <= pos < top` (:525-535, :498-505,
+        :617-620), exactly, and it is the same rule `_cell_count` bins pipes by, so the
+        cell whose capacity was checked is the cell the water actually enters.
         """
         if len(self.layers) == k:
             return
@@ -261,10 +265,12 @@ class HotWaterTank(_UpstreamTank):
             self.layers = cells
             # sets the distance conduction crosses between neighbouring cells (mm -> m)
             self.layer_height = height / k / 1000
+            # `value is not None` skips an object upstream never bound at all, which is
+            # what a `pos` outside the vessel leaves behind (:532-534 assigns nothing).
             for obj, attr, value in self._full_bindings:
                 if value is not None:
-                    mid = (value.bottom + value.top) / 2
-                    setattr(obj, attr, cells[min(int(mid * k / height), k - 1)])
+                    setattr(obj, attr,
+                            cells[min(int(obj.pos * k / height), k - 1)])
         for conn in self.connections.values():
             conn.layers = self.layers
             conn.update()
