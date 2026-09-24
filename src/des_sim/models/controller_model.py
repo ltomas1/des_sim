@@ -668,7 +668,7 @@ class Controller():
             dhw_F = min(self.max_flow, dhw_F)
             self.dhw_supply = dhw_F * 4184 * self.dhw_Tdelta
 
-            new_flow, self.P_hr_dhw = self.hr.step(self.dhw_out_T, self.dhw_demand, self.T_dhw_sp, self.dhw_out_T - self.dhw_Tdelta)
+            new_flow, self.P_hr_dhw = self.hr.step(self.dhw_out_T, self.dhw_demand, self.T_dhw_sp, self.T_dhw_sp - self.dhw_Tdelta)
             if self.P_hr_dhw > 0:
                 self.dhw_out_T = self.T_dhw_sp
                 dhw_F = new_flow
