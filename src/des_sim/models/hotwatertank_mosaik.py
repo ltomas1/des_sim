@@ -75,6 +75,7 @@ unaffected, but anything reading `layers` or `T_layers` directly sees the curren
 """
 import math
 
+import mosaik_components.heatpump.hotwatertank.hotwatertank as _upstream_module
 from mosaik_components.heatpump.hotwatertank.hotwatertank import (
     HotWaterTank as _UpstreamTank,
     Layer,
@@ -84,6 +85,9 @@ from mosaik_components.heatpump.hotwatertank.hotwatertank import (
 from mosaik_components.heatpump.hotwatertank.hotwatertank_mosaik import (
     HotWaterTankSimulator as _UpstreamSim,
 )
+
+# Override upstream's C_W = 4180 so the tank uses the same cp as the rest of des_sim.
+_upstream_module.C_W = 4184
 
 _original_connection_update = Connection.update
 

@@ -52,7 +52,7 @@ The CHP model simulates a staged combined heat and power unit. It extends the ga
 | Parameter | Type | Unit | Default | Description |
 |---|---|---|---|---|
 | `heating_value` | float | J/g | `10833.3` | Fuel heating value. Default is for natural gas. Set this if using a different fuel. |
-| `cp` | float | J/kg.K | `4187` | Specific heat capacity of the working fluid. Default is water. Set this if using a different fluid. |
+| `cp` | float | J/kg.K | `4184` | Specific heat capacity of the working fluid. Default is water. Set this if using a different fluid. |
 | `startup_limit` | float | min | — | Duration of the startup transient in minutes. When set alone (no coefficients), the built-in linear ramp is used. When set with `startup_coeff` or `startup_eta_coeff`, your custom polynomial is used instead. See Startup behaviour below. |
 | `startup_coeff` | list[float] | — | — | Polynomial coefficients for power output during startup. See Startup behaviour below. |
 | `startup_eta_coeff` | list[float] | — | — | Polynomial coefficients for efficiency during startup. See Startup behaviour below. |
