@@ -52,7 +52,7 @@ class Transformer_base:
         - 'heat_out_caps' (list or array): explicit heat output capacities (W)
         - 'nom_P_th' (float): nominal thermal power (W)
         - 'op_stages' (list): relative stage fractions (e.g. [0, 1])
-        - 'cp' (float): specific heat capacity, default 4187 J/kgK
+        - 'cp' (float): specific heat capacity, default 4184 J/kgK
         - 'set_temp' (float): fixed outlet temperature (deg C)
         - 'set_flow' (float): fixed mass flow (kg/s)
         - 'efficiency' (float): nominal efficiency: fuel to thermal
@@ -66,7 +66,7 @@ class Transformer_base:
         self.heat_out_caps = params.get('heat_out_caps', None)# list 
         self.nom_P_th = params.get('nom_P_th', None)
         self.op_stages = params.get('op_stages', [0,1])
-        self.cp = params.get('cp', 4187) #specific heat capacity of the working fluid, default water J/kgK
+        self.cp = params.get('cp', 4184) #specific heat capacity of the working fluid, default water J/kgK
         self.set_temp = params.get('set_temp', None)
         self.set_flow = params.get('set_flow', None) #fixed flow rate kg/s
         self.nom_eta = params.get('efficiency', None)
@@ -163,7 +163,7 @@ class Transformer_base:
         #         "{name}: 'heating_value' not provided; Boiler will default to 10833.3."
         #     ),
         #     "cp": (
-        #         "{name}: 'cp' (specific heat capacity) not provided; Boiler will default to 4187 J/kgK (water)."
+        #         "{name}: 'cp' (specific heat capacity) not provided; Boiler will default to 4184 J/kgK (water)."
         #     ),
         #     "op_stages": (
         #         "{name}: 'op_stages' not provided; Boiler will default to [0, 1] (0% and 100% of nominal power)."

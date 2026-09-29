@@ -68,8 +68,8 @@ def test_step_with_set_temp():
     transformer.step(0)
     
     # Check mass flow: mdot = P_th / (cp * delta_T)
-    # mdot = 50000 / (4187 * (80 - 60)) = 50000 / 83740 = 0.59708... kg/s
-    assert transformer.mdot == pytest.approx(0.59708, abs=0.001)
+    # mdot = 50000 / (4184 * (80 - 60)) = 50000 / 83680 = 0.59751... kg/s
+    assert transformer.mdot == pytest.approx(0.59751, abs=0.001)
     assert transformer.temp_out == 80.0
     
     # Check fuel: (P_th * hours) / (eta * heat_value)
@@ -89,8 +89,8 @@ def test_step_with_set_flow():
     transformer.step(0)
     
     # Check output temp: temp_out = (P_th / (mdot * cp)) + temp_in
-    # temp_out = (50000 / (1.0 * 4187)) + 60 = 11.94... + 60 = 71.941...
-    assert transformer.temp_out == pytest.approx(71.941, abs=0.001)
+    # temp_out = (50000 / (1.0 * 4184)) + 60 = 11.95... + 60 = 71.950...
+    assert transformer.temp_out == pytest.approx(71.950, abs=0.001)
     assert transformer.mdot == 1.0
 
 def test_reverse_flow_prevention():
