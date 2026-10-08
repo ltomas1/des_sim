@@ -477,6 +477,28 @@ def test_generator_hysteresis():
     ctrl.step(2700)
     assert ctrl.generators["chp_status"] == "off", "CHP should hold OFF"
 
+@pytest.mark.parametrize("T_amb,exp_hp", [(10.0, "off"), (-10.0, "on")])
+def test_generator_turn_on_temp_reference(T_amb, exp_hp):
+    """turn_on_temp referencing req_shTsup (heating curve + 5 K margin) plus offset.
+    floor_high_insulation: T_amb 10 °C -> req_shTsup 28 °C -> on <= 33, off >= 38
+                           T_amb -10 °C -> req_shTsup 40 °C -> on <= 45, off >= 50
+    The same sensor reading (40 °C) turns the HP off or on depending on T_amb."""
+    params = make_controller_params()
+    params["logic"]["hp"] = {
+        "turn_on": {"tank": "tank1", "layer": "sensor_2",
+                    "turn_on_temp": {"ref": "req_shTsup", "offset": 5}}
+    }
+    ctrl = Controller(params, warn=False)
+    ctrl.step_size = 900
+    ctrl.T_amb = T_amb
+    ctrl.HP_P_Required = 0.0
+    ctrl.sh_demand = ctrl.dhw_demand = ctrl.heat_demand = 0.0
+    ctrl.tank_temps["tank1"]["sensor_2"] = 40.0
+
+    ctrl.step(0)
+
+    assert ctrl.generators["hp_status"] == exp_hp
+
 def test_3pipe_two_hop_cascade_balancer():
     """3-pipe with DHW demand creates a deficit at tank2 (the DHW return
     goes back to tank0, not tank2). The cascade chain

@@ -388,18 +388,26 @@ class Controller():
                             return True
                     return False
 
-                
+                def resolve_temp(val):
+                    '''
+                    Returns the setpoint temperature: either a fixed value, or {'ref': attr, 'offset': dT}
+                    referencing a controller attribute, e.g. {'ref': 'req_shTsup', 'offset': 5}.
+                    '''
+                    if isinstance(val, dict):
+                        return helpers.get_nested_attr(self, val['ref']) + val.get('offset', 0)
+                    return val
+
                 for gen_, cond in logic.items():
                     #gen_ will be the exact key in the dict, with the dhw, sh suffix and such.
 
                     turn_on_cfg = cond.get('turn_on', {})
                     tank_id = turn_on_cfg.get('tank')
                     tank_layer = turn_on_cfg.get('layer')
-                    temp_sp_low = turn_on_cfg.get('turn_on_temp')
+                    temp_sp_low = resolve_temp(turn_on_cfg.get('turn_on_temp'))
 
                     turn_off_tank_id = cond.get('turn_off', {}).get('tank', tank_id) # defaults to the same tank as turn-on condition
                     turn_off_tank_layer = cond.get('turn_off', {}).get('layer', tank_layer)
-                    temp_sp_high = cond.get('turn_off', {}).get('turn_off_temp', temp_sp_low + 5 if temp_sp_low is not None else None)
+                    temp_sp_high = resolve_temp(cond.get('turn_off', {}).get('turn_off_temp', temp_sp_low + 5 if temp_sp_low is not None else None))
 
                     add_conditions = cond.get('add_conditions', {})
 
@@ -794,8 +802,12 @@ class Controller():
             "logic": {
                 "required": True,
                 "types": (dict,),
-                "pred": lambda v: (len(v) > 0 and all(isinstance(k, str) and isinstance(val, dict) for k, val in v.items())),
+                "pred": lambda v: (len(v) > 0 and all(isinstance(k, str) and isinstance(val, dict) for k, val in v.items())
+                    and all(not isinstance(t, dict) or isinstance(t.get('ref'), str)
+                            for val in v.values() for key in ('turn_on', 'turn_off')
+                            for t in [val.get(key, {}).get(f'{key}_temp')])),
                 "msg": ("'logic' must be a non-empty dict mapping generator names (strings) to dicts. "
+                        "'turn_on_temp'/'turn_off_temp' must be a number or {'ref': <attribute>, 'offset': <number>}."
                 ),
             },
             "tank": {

@@ -121,6 +121,14 @@ Each generator entry follows this pattern:
 - `turn_on_temp` — the generator turns on when the sensor reading drops at or below this value [°C].
 - `turn_off_temp` — the generator turns off when the sensor reading rises at or above this value [°C]. If omitted, defaults to `turn_on_temp + 5 °C`.
 
+Instead of a fixed value, `turn_on_temp` and `turn_off_temp` can reference any controller attribute plus an optional offset [K]. The value is evaluated every step. For example, to turn the heat pump on when the sensor drops below the required SH supply temperature (heating curve + `dhn_dT_margin`) plus 5 K:
+
+```json
+"turn_on_temp": {"ref": "req_shTsup", "offset": 5}
+```
+
+The user has to make sure the referenced attribute is set in the chosen `supply_config` (e.g. `req_shTsup` is not set in `2-pipe`) and that the resulting temperatures are reachable by the generator.
+
 ### Additional conditions
 
 `add_conditions` can be added to override the temperature rule with a secondary signal. There are two "standard" 'add_conditions' that could be added:
