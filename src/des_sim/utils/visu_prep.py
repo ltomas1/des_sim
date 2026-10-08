@@ -823,7 +823,7 @@ def _compute_energies(df: pd.DataFrame, *, params: Dict[str, Any], step_size: fl
     if "dch_power" in df.columns:
         energies["dch_power"] = _get_energy(df["dch_power"], step_size=step_size)
 
-    # Check differences in heat supply vs demand for 2-runner cases
+    # Check differences in heat supply vs demand for 2-pipe cases
     energies["total_supply"] = (
         energies["chp_supply"] + energies["boiler_supply"] + energies["hp_supply"] + energies["hrods_supply"]
     )
@@ -857,8 +857,8 @@ def _build_electrical_links(df: pd.DataFrame, *, input_df: pd.DataFrame, step_si
 
     if "Household_demand" in clone_df.columns:
         users["Household Electricity"] = clone_df["Household_demand"]
-    elif "Electricity demand[kW]" in input_df.columns:
-        users["Household Electricity"] = input_df["Electricity demand[kW]"]*1000
+    elif "Electricity Demand [kW]" in input_df.columns:
+        users["Household Electricity"] = input_df["Electricity Demand [kW]"]*1000
 
     if "HP_P_Required" in clone_df.columns:
         users["Heat Pump"] = clone_df["HP_P_Required"]
@@ -1092,6 +1092,12 @@ def _build_aggregated_traces(df: pd.DataFrame, params_ctrl: Dict[str, Any]) -> l
         if df[col].sum() > 0:
             tank_label = col.split("_")[0]  # e.g. "HWT2"
             traces.append({"col": col, "name": f"Heating Rod ({tank_label})", "color": "yellow", "yaxis": "y1", "dash": "solid"})
+
+    # Decentralized DHW heating (2-pipe-dch)
+    if "dch_power" in df.columns and df["dch_power"].sum() > 0:
+        traces.append({"col": "dch_power", "name": "Decentral DHW heater (el.)", "color": "indigo", "yaxis": "y1", "dash": "solid"})
+    if params_ctrl.get("supply_config") == "2-pipe-dch" and "dhw_supply" in df.columns and df["dhw_supply"].sum() > 0:
+        traces.append({"col": "dhw_supply", "name": "DHW preheating (DHN)", "color": "teal", "yaxis": "y1", "dash": "solid"})
     
     # Loads 
     if "Heat Demand [KW]" in df.columns:
@@ -1114,7 +1120,7 @@ def _build_aggregated_traces(df: pd.DataFrame, params_ctrl: Dict[str, Any]) -> l
         if top_col in df.columns:
             traces.append({"col": top_col,    "name": f"Tank[{i}] top Temp",    "color": colors["top"],    "yaxis": "y2", "dash": "solid"})
 
-    # --- 3. Supply / return temperature traces (y2), runner-config-dependent ---
+    # --- 3. Supply / return temperature traces (y2), pipe-config-dependent ---
     config = params_ctrl.get("supply_config")
 
     def _add_temp_trace(spec: Optional[str], name: str, color: str, dash: str = "solid") -> None:
@@ -1124,18 +1130,22 @@ def _build_aggregated_traces(df: pd.DataFrame, params_ctrl: Dict[str, Any]) -> l
         if col in df.columns:
             traces.append({"col": col, "name": name, "color": color, "yaxis": "y2", "dash": dash})
 
-    if config == "2-runner":
+    if config in ("2-pipe", "2-pipe-dch"):
         _add_temp_trace(params_ctrl.get("supply_conn"), "Supply temp", SUPPLY_RETURN_COLORS["heat"])
         _add_temp_trace(params_ctrl.get("return_conn"), "Return temp", SUPPLY_RETURN_COLORS["heat"], dash="dash")
 
-    elif config in ("3-runner", "4-runner"):
+        # sliding DHN setpoint from the heating curve
+        if config == "2-pipe-dch" and "req_shTsup" in df.columns:
+            traces.append({"col": "req_shTsup", "name": "DHN supply setpoint", "color": SUPPLY_RETURN_COLORS["heat"], "yaxis": "y2", "dash": "dot"})
+
+    elif config in ("3-pipe", "4-pipe"):
         _add_temp_trace(params_ctrl.get("sh_out"),  "SH supply Temp (cold tank)", SUPPLY_RETURN_COLORS["sh"])
         _add_temp_trace(params_ctrl.get("sh_out2"), "SH supply Temp (hot tank)",  SUPPLY_RETURN_COLORS["sh"],  dash="dot")
         _add_temp_trace(params_ctrl.get("dhw_out"), "DHW supply Temp",            SUPPLY_RETURN_COLORS["dhw"])
 
-        if config == "3-runner":
+        if config == "3-pipe":
             _add_temp_trace(params_ctrl.get("return_conn"), "Return temp", SUPPLY_RETURN_COLORS["sh"], dash="dash")
-        else:  # 4-runner
+        else:  # 4-pipe
             _add_temp_trace(params_ctrl.get("sh_ret"),  "SH return Temp",  SUPPLY_RETURN_COLORS["sh"],  dash="dash")
             _add_temp_trace(params_ctrl.get("dhw_ret"), "DHW return Temp", SUPPLY_RETURN_COLORS["dhw"], dash="dash")
 

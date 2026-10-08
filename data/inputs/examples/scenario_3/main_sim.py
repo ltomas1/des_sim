@@ -125,7 +125,7 @@ def run_DES(params, collect=True, plot_graph=False):
     # -------------------------------------------------------------Connect entities----------------------------------------------------------------------------
 
     world.connect(heat_load[0], ctrls[0], 'T_amb', ('Heat Demand [kW]', 'heat_demand'), ('Domestic hot water (kW)' ,  'dhw_demand'), ('Space heating (kW)', 'sh_demand')
-                  , ('Timestamp', 'timestamp'), ('offset_Electricy demand[kW]', 'pred_el_demand'))
+                  , ('Timestamp', 'timestamp'), ('offset_Electricity Demand [kW]', 'pred_el_demand'))
     world.connect(pv_mod[0], ctrls[0], ('Power[w]', 'pv_gen'))
 
     """__________________________________________ hwts ___________________________________________________________________""" 
