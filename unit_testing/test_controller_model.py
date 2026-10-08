@@ -170,22 +170,22 @@ def test_2pipe_energy_balance_steady_state_multistep():
 
 def test_2pipe_dch_energy_balance_steady_state_multistep():
     """
-    2-pipe-dch: 2-pipe network for SH, plus a dedicated decentralized
-    electric heater for DHW (no tank involvement for DHW).
+    2-pipe-dch: 2-pipe network for SH and DHW preheating, the rest of the DHW
+    is covered by decentralized electric heaters.
 
     Differences from 2-pipe:
-    - Uses sh_demand (not heat_demand) for the tank-side calculation.
-    - dch_power = dhw_demand / 0.98 (98% efficient electric heater for DHW).
-    - sh_supply is the tank-side SH delivery; heat_supply and dhw_supply
-      are NOT updated by this config (do not assert on them).
+    - Supply temp = heating curve + dhn_dT_margin (5 K), spread from the curve.
+    - DHW is preheated in the substation HX up to T_dhn_sp - dhw_hx_dT,
+      the share from the network is (T_pre - T_cold) / (T_dch_sp - T_cold).
+    - dch_power = remaining DHW / 0.98.
+
+    With T_amb = 10 °C and floor_high_insulation:
+        curve supply 23 °C -> T_dhn_sp 28 °C, T_pre 25 °C
+        preheat share = (25 - 10) / (50 - 10) = 0.375
 
     Per-step invariants (no ideal heater):
-        fhot * cp * (sup_T - ret_T) ≈ sh_demand_W
-        dch_power == dhw_demand_W / 0.98
-
-    Cumulative:
-        sum(sh_supply * step_size) ≈ sh_demand_W * N * step_size
-        sum(dch_power * step_size) ≈ (dhw_demand_W / 0.98) * N * step_size
+        fhot * cp * (sup_T - ret_T) ≈ sh_demand_W + 0.375 * dhw_demand_W
+        dch_power == 0.625 * dhw_demand_W / 0.98
     """
     ctrl = make_controller(config="2-pipe-dch")
     CP = 4184
@@ -194,8 +194,9 @@ def test_2pipe_dch_energy_balance_steady_state_multistep():
     SH_DEMAND_KW = 15.0
     DHW_DEMAND_KW = 5.0
     SUP_T_SOURCE = 80.0
+    PRE_SHARE = 0.375
 
-    total_sh_J = 0.0
+    total_network_J = 0.0
     total_dch_electric_J = 0.0
 
     for step_num in range(N_STEPS):
@@ -208,28 +209,53 @@ def test_2pipe_dch_energy_balance_steady_state_multistep():
 
         ctrl.step(step_num * ctrl.step_size)
 
-        # --- Tank-side energy balance (SH circuit only) ---
+        assert ctrl.T_dhn_sp == pytest.approx(28.0)
+        assert ctrl.T_dhw_pre == pytest.approx(25.0)
+
+        # --- Tank-side energy balance (SH + DHW preheating) ---
         fhot = -ctrl.tank_connections["tank2"]["heat_out2_F"]
         ret_T = ctrl.tank_connections["tank0"]["heat_in_T"]
         energy_carried = fhot * CP * (SUP_T_SOURCE - ret_T)
+        expected_network_W = 15_000.0 + PRE_SHARE * 5_000.0
 
         assert ctrl.IdealHrodsum == 0, f"step {step_num}: ideal heater fired"
-        assert energy_carried == pytest.approx(15_000.0, rel=1e-3), (
-            f"step {step_num}: SH energy = {energy_carried:.2f}W"
+        assert energy_carried == pytest.approx(expected_network_W, rel=1e-3), (
+            f"step {step_num}: network energy = {energy_carried:.2f}W"
         )
 
         # --- 2-pipe-dch-specific ---
         assert ctrl.sh_supply == pytest.approx(15_000.0, abs=0.1)
-        assert ctrl.dch_power == pytest.approx(5_000.0 / 0.98, abs=0.1)
+        assert ctrl.dhw_supply == pytest.approx(PRE_SHARE * 5_000.0, abs=0.1)
+        assert ctrl.dch_power == pytest.approx((1 - PRE_SHARE) * 5_000.0 / 0.98, abs=0.1)
 
         # --- Cumulative ---
-        total_sh_J += ctrl.sh_supply * ctrl.step_size
+        total_network_J += (ctrl.sh_supply + ctrl.dhw_supply) * ctrl.step_size
         total_dch_electric_J += ctrl.dch_power * ctrl.step_size
 
-    expected_sh_J = SH_DEMAND_KW * 1000 * N_STEPS * 900
-    expected_dch_J = (DHW_DEMAND_KW * 1000 / 0.98) * N_STEPS * 900
-    assert total_sh_J == pytest.approx(expected_sh_J, rel=1e-3)
+    expected_network_J = (SH_DEMAND_KW + PRE_SHARE * DHW_DEMAND_KW) * 1000 * N_STEPS * 900
+    expected_dch_J = ((1 - PRE_SHARE) * DHW_DEMAND_KW * 1000 / 0.98) * N_STEPS * 900
+    assert total_network_J == pytest.approx(expected_network_J, rel=1e-3)
     assert total_dch_electric_J == pytest.approx(expected_dch_J, rel=1e-3)
+
+def test_2pipe_dch_above_heating_limit_only_preheats_dhw():
+    """
+    2-pipe-dch above T_lim: no SH, the network keeps running at the curve's
+    minimum (20 °C + 5 K margin) and only preheats DHW.
+        T_pre = 25 - 3 = 22 °C -> share = (22 - 10) / (50 - 10) = 0.3
+    """
+    ctrl = make_controller(config="2-pipe-dch", T_amb=20.0)
+    ctrl.sh_demand = 15.0
+    ctrl.dhw_demand = 5.0
+    ctrl.tank_connections["tank2"]["heat_out2_T"] = 80.0
+
+    ctrl.step(0)
+
+    assert ctrl.T_dhn_sp == pytest.approx(25.0)
+    assert ctrl.sh_supply == 0
+    assert ctrl.dhw_supply == pytest.approx(0.3 * 5_000.0, abs=0.1)
+    assert ctrl.dch_power == pytest.approx(0.7 * 5_000.0 / 0.98, abs=0.1)
+    # preheat return: max(25 - 15, 10 + 3) = 13 °C
+    assert ctrl.tank_connections["tank0"]["heat_in_T"] == pytest.approx(13.0)
 
 def test_3pipe_energy_balance_steady_state_multistep():
     """

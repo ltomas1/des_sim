@@ -17,6 +17,24 @@ The following params must be set:
 - `return_conn` — tank port for the return flow
 - `T_dhn_sp` — DHN setpoint temp
 
+### 2-pipe-dch
+
+Low-temperature 2-pipe network with decentralized DHW heating. The network carries space heating and preheats DHW in each substation; electric instantaneous heaters (98 % efficiency) at the consumers heat the DHW the rest of the way.
+
+**Network temperatures:** in every step the supply and return temperature are taken from the selected `heating_curve` (see Heating curves below) and shifted up by `dhn_dT_margin` to account for the substation heat exchanger and network losses. The SH spread is the curve's `Tsup - Tret`; `heat_dT` and a `T_dhn_sp` given in the params are not used. Above `T_lim` `sh_demand` is set to 0, but the network keeps running at the curve's minimum supply temperature (plus margin) for DHW preheating. Network heat losses are not modelled; the margin only raises the temperature the tanks have to provide.
+
+**DHW preheating:**
+- Preheat temperature: `T_dhw_pre = min(T_dhn_sp - dhw_hx_dT, T_dch_sp)`
+- Share from the network: `(T_dhw_pre - T_cold_water) / (T_dch_sp - T_cold_water)`, clamped to `[0, 1]`. This share of `dhw_demand` is reported as `dhw_supply`.
+- The remaining DHW is covered electrically: `dch_power = (dhw_demand - dhw_supply) / 0.98`.
+- Network-side return of the preheating uses the same fixed spread as the DHW circuit in `3-pipe`/`4-pipe`: `max(T_dhn_sp - dhw_Tdelta, T_cold_water + dhw_hx_dT)`. The lower bound is what a counter-flow HX can reach at most.
+
+SH and preheating flows are mixed into one return at `return_conn`. If `max_flow` limits the flow, `sh_supply` and `dhw_supply` are reduced proportionally.
+
+The following params must be set:
+- `supply_conn` — tank port to draw heat from
+- `return_conn` — tank port for the return flow
+
 ### 3-pipe
 
 SH and DHW have separate supply pipes but share a single return. The controller computes flow for each circuit independently.
@@ -44,7 +62,7 @@ The following params must be set:
 
 | Parameter | Type | Unit | Description |
 |---|---|---|---|
-| `supply_config` | str | — | DHN topology. Must be `"2-pipe"`, `"3-pipe"` or `"4-pipe"`. See DHN configuration above. |
+| `supply_config` | str | — | DHN topology. Must be `"2-pipe"`, `"2-pipe-dch"`, `"3-pipe"` or `"4-pipe"`. See DHN configuration above. |
 | `gens` | list[str] | — | Names of the generators in the system, e.g. `["hp", "chp", "boiler"]`. Every name listed here must have a corresponding entry in `logic`, otherwise that generator will not run. |
 | `NumberofTanks` | int | — | Number of tanks in the system. Tanks are indexed from 0, so `3` creates `tank0`, `tank1`, `tank2`. |
 | `logic` | dict | — | Heuristic rules defining when each generator turns on and off. See Generator control logic below. |
@@ -55,12 +73,16 @@ The following params must be set:
 
 | Parameter | Type | Unit | Default | Description |
 |---|---|---|---|---|
-| `heating_curve` | str | — | `"floor_high_insulation"` | Heating curve for SH supply temperature calculation. Used in `3-pipe` and `4-pipe` only. See Heating curves below. |
+| `heating_curve` | str | — | `"floor_high_insulation"` | Heating curve for SH supply temperature calculation. Used in `2-pipe-dch`, `3-pipe` and `4-pipe`. See Heating curves below. |
 | `T_lim` | float | °C | `15` | Ambient temperature above which no space heating is needed. Used to scale the SH return temperature by relative heating load. See Heating curves below. |
 | `T_amb_nom` | float | °C | `-10` | Design/nominal outdoor temperature the heating system is sized for. Used together with `T_lim` to scale the SH return temperature. See Heating curves below. |
-| `dhw_Tdelta` | float | °C | `15` | Temperature difference between DHW supply and return. Used to compute DHW flow rate. |
+| `dhw_Tdelta` | float | °C | `15` | Temperature difference between DHW supply and return. Used to compute DHW flow rate. In `2-pipe-dch` the spread of the DHW preheating on the network side. |
 | `T_dhw_sp` | float | °C | `65` | DHW supply temperature setpoint. Used by the ideal heating rod when `Ideal_hr_mode` is `"on"`. |
-| `heat_dT` | float | °C | `15` | Temperature difference between supply and return used to compute flow rate in `2-pipe` config. |
+| `heat_dT` | float | °C | `15` | Temperature difference between supply and return used to compute flow rate in `2-pipe` config. Not used in `2-pipe-dch` (spread comes from the heating curve). |
+| `dhn_dT_margin` | float | K | `5` | Added to the heating curve's supply and return temperature to get the DHN temperatures. Used in `2-pipe-dch` only. |
+| `T_cold_water` | float | °C | `10` | Cold water temperature for the DHW preheating. Used in `2-pipe-dch` only. |
+| `T_dch_sp` | float | °C | `50` | Outlet temperature of the decentralized electric DHW heaters. Must be higher than `T_cold_water`. Used in `2-pipe-dch` only. |
+| `dhw_hx_dT` | float | K | `3` | Approach temperature of the DHW preheating heat exchanger in the substation. Used in `2-pipe-dch` only. |
 | `Ideal_hr_mode` | str | — | `"off"` | When set to `"on"`, enables an ideal backup heater that covers any supply deficit. Useful for identifying undersized components. |
 | `control_strategy` | str | — | `"1"` | Generator control strategy. Currently only `"1"` is supported. |
 | `operation_mode` | str | — | `"heating"` | Operating mode of the system. Currently only `"heating"` is supported. |
@@ -165,7 +187,7 @@ The return temperature scales with the relative heating load. This load-dependen
 
 At `T_amb_24h_mean == T_amb_nom`, `Qdot_rel == 1` and the return temperature matches `Tsupply - delta_T`, same as the curve's nominal ΔT. `Qdot_rel` is clamped to the `[0.01, 1]` range, so the SH ΔT never exceeds the curve's nominal `delta_T`, even if the ambient temperature drops further below `T_amb_nom`. As the average ambient temperature rises toward `T_lim`, `Qdot_rel` shrinks toward its floor of `0.01` and the gap between supply and return narrows accordingly (the supply/return gap itself is additionally floored at 1 K).
 
-Once the 24h average ambient temperature exceeds `T_lim`, the heating limit has been reached and the controller zeroes `sh_demand` for that step regardless of the demand passed in.
+Once the 24h average ambient temperature exceeds `T_lim`, the heating limit has been reached and the controller zeroes `sh_demand` for that step regardless of the demand passed in. In `2-pipe-dch` only the SH part is zeroed; the network keeps running at the curve's minimum supply temperature for DHW preheating.
 
 Available options for the heating curves are:
 
@@ -185,9 +207,11 @@ Available options for the heating curves are:
 
 **Output attributes**
 
-- `sh_supply` — float [W]: heat supplied to the space heating circuit in the current timestep. Used in `3-pipe` and `4-pipe` only.
-- `dhw_supply` — float [W]: heat supplied to the DHW circuit in the current timestep. Used in `3-pipe` and `4-pipe` only.
+- `sh_supply` — float [W]: heat supplied to the space heating circuit in the current timestep. Used in `2-pipe-dch`, `3-pipe` and `4-pipe`.
+- `dhw_supply` — float [W]: heat supplied to the DHW circuit in the current timestep. Used in `3-pipe` and `4-pipe`; in `2-pipe-dch` the DHW preheating from the network.
 - `heat_supply` — float [W]: total heat supplied. Used in `2-pipe` config only.
+- `dch_power` — float [W]: electric power of the decentralized DHW heaters (DHW not covered by the preheating). Used in `2-pipe-dch` only.
+- `T_dhw_pre` — float [°C]: DHW temperature after preheating. Used in `2-pipe-dch` only.
 - `generators` — dict: per-generator status and demand, e.g. `generators['hp_status']`, `generators['hp_demand']`.
 - `tank_connections` — dict: per-tank port temperatures and flow rates, e.g. `tank_connections['tank1']['heat_out_T']`.
 - `IdealHrodsum` — float [W]: total power supplied by the ideal backup heater. This is used to detect and quantify heat supply deficits, either because the generators are not able to supply the heat demand or because the temperature falls below the needed level.
@@ -198,7 +222,7 @@ Available options for the heating curves are:
 - `step(time)` — advances the controller by one timestep. Reads sensor temperatures, applies generator logic, computes supply flows, and updates tank balancing.
 - `validate_params(params)` — validates the configuration before the simulation starts. Raises `IncompleteConfigError` if required parameters are missing or inconsistent.
 - `calc_heat_supply(config)` — computes flow rates and temperatures for SH and DHW circuits based on the chosen pipe configuration.
-- `supply_temp(out_temp, buildingtype)` — returns the SH supply and return temperature from the selected heating curve, depending on the 24h average of the ambient temperature. The return temperature is scaled by the relative heating load (see Heating curves below). Used internally by `calc_heat_supply`.
+- `supply_temp(out_temp, buildingtype)` — returns the SH (or, in `2-pipe-dch`, DHN) supply and return temperature from the selected heating curve, depending on the 24h average of the ambient temperature. The return temperature is scaled by the relative heating load (see Heating curves below). Used internally by `calc_heat_supply`.
 
 ## Exception
 

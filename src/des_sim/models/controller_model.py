@@ -85,7 +85,11 @@ class Controller():
         self.dhw_Tdelta = params.get('dhw_Tdelta', 15)              # The temperature difference in the dhw circuit.
         self.T_dhw_sp = params.get('T_dhw_sp', 65)
         self.T_dhn_sp = params.get('T_dhn_sp', None)                # The temperature set point for the distribution, in 2-pipe and 2-pipe-dch setup
-        self.heat_dT = params.get('heat_dT', 15)                    # The temperature difference in 2-pipe and 2-pipe-dch setup
+        self.heat_dT = params.get('heat_dT', 15)                    # The temperature difference in 2-pipe setup
+        self.dhn_dT_margin = params.get('dhn_dT_margin', 5)        # Margin on the heating curve temps for the DHN in 2-pipe-dch (substation HX, network losses)
+        self.T_cold_water = params.get('T_cold_water', 10)          # Cold water temp for the DHW preheating in 2-pipe-dch
+        self.T_dch_sp = params.get('T_dch_sp', 50)                  # Outlet temp of the decentralized electric heater in 2-pipe-dch
+        self.dhw_hx_dT = params.get('dhw_hx_dT', 3)                 # Approach temp of the DHW preheating HX in 2-pipe-dch
         self.params_hwt = params.get('tank')
         self.max_flow = params.get('max_flow', 20)                  # The max flow rate permissible in one step.
         
@@ -115,6 +119,7 @@ class Controller():
         
         # other attrs---------------------
         self.req_shTsup = None # ONLY for debugging, to see the required supply temp for SH circuit.
+        self.T_dhw_pre = None               # DHW temp after preheating by the DHN in 2-pipe-dch (in °C)
 
         self.T_amb = None                   # The ambient air temperature (in °C)
         self.heat_source_T = None           # The temperature of source for the heat pump (in °C)
@@ -160,7 +165,7 @@ class Controller():
         self.charge_battery = None # The power to charge the battery [W]
         self.discharge_battery = None # The power to discharge the battery [W]
 
-        self.pred_el_demand = None #The predicted/future electricity demand.
+        self.pred_el_demand = None #The predicted/future electricity demand (input in kW, converted to W in step).
         
         self.timestamp = None
         self.hp_surplus = False
@@ -208,6 +213,9 @@ class Controller():
             self.dhw_demand = 0
         else:
             self.dhw_demand *= 1000
+
+        if self.pred_el_demand is not None:
+            self.pred_el_demand *= 1000     # kW -> W, to match pv_gen and chp_el
         
         self.timestamp = pd.to_datetime(self.timestamp)
         
@@ -569,45 +577,69 @@ class Controller():
         heating (SH) circuit"""
         
         if config == '2-pipe' or config == '2-pipe-dch':
-            try:
-                heat_in_F = self.heat_demand/ (4184 * self.heat_dT)
-                if config == '2-pipe-dch':
-                    heat_in_F = self.sh_demand/ (4184 * self.heat_dT)
-            except ZeroDivisionError:
-                heat_in_F = 0
+            if config == '2-pipe-dch':
+                # DHN temps follow the SH heating curve, shifted up by a margin for substation HX and network losses
+                Tsup_curve, Tret_curve = self.supply_temp(self.T_amb_24h_mean, self.heating_curve)
+                self.T_dhn_sp = Tsup_curve + self.dhn_dT_margin
+                self.req_shTsup = self.T_dhn_sp # only for debugging
+                self.heat_dT_sh = Tsup_curve - Tret_curve
+
+                if self.T_lim < self.T_amb_24h_mean:    # limit temperature for SH has been reached
+                    self.sh_demand = 0
+
+                # DHW: preheated by the network in the substation HX, the rest by the decentralized electric heater
+                self.T_dhw_pre = min(self.T_dhn_sp - self.dhw_hx_dT, self.T_dch_sp)
+                pre_share = (self.T_dhw_pre - self.T_cold_water) / (self.T_dch_sp - self.T_cold_water)
+                pre_share = min(1, max(0, pre_share))
+                dhw_pre = self.dhw_demand * pre_share
+                self.dch_power = (self.dhw_demand - dhw_pre) / 0.98 #assuming 98% efficiency for the decentralized electric heater
+
+                # preheat return with the same fixed spread as in 3-/4-pipe, but not below what the HX allows
+                self.dhw_rT = max(self.T_dhn_sp - self.dhw_Tdelta, self.T_cold_water + self.dhw_hx_dT)
+                dhw_dT = self.T_dhn_sp - self.dhw_rT
+
+                sh_F = self.sh_demand / (4184 * self.heat_dT_sh)
+                dhw_F = dhw_pre / (4184 * dhw_dT) if dhw_dT > 0 else 0
+                demand = self.sh_demand + dhw_pre
+                heat_in_F = sh_F + dhw_F
+                dT = demand / (4184 * heat_in_F) if heat_in_F > 0 else self.heat_dT_sh # spread of the mixed SH + DHW return
+            else:
+                demand = self.heat_demand
+                dT = self.heat_dT
+                heat_in_F = demand / (4184 * dT)
 
             heat_in_F = min(self.max_flow, max(0,heat_in_F))
+            supplied = heat_in_F * 4184 * dT
 
             if config == '2-pipe-dch':
-                self.sh_supply = heat_in_F * 4184 * self.heat_dT
-                self.dch_power = self.dhw_demand / 0.98 #assuming 98% efficiency for the decentralized electric heater
+                share = supplied / demand if demand > 0 else 0 # split a flow limit proportionally on SH and DHW
+                self.sh_supply = self.sh_demand * share
+                self.dhw_supply = dhw_pre * share
             else:
-                self.heat_supply = heat_in_F * 4184 * self.heat_dT
+                self.heat_supply = supplied
 
             temp = helpers.get_nested_attr(self, f"tank_connections.{self.sup_tank}_T") #the available temperature in tank
 
-            ret_temp = self.T_dhn_sp - self.heat_dT # Return temp in case of ideal supply temperature
+            ret_temp = self.T_dhn_sp - dT # Return temp in case of ideal supply temperature
 
-            if config == '2-pipe-dch':
-                new_flow, self.IdealHrodsum = self.hr.step(temp, self.sh_demand, self.T_dhn_sp, ret_temp)
-            else:
-                new_flow, self.IdealHrodsum = self.hr.step(temp, self.heat_demand, self.T_dhn_sp, ret_temp)
+            new_flow, self.IdealHrodsum = self.hr.step(temp, demand, self.T_dhn_sp, ret_temp)
 
             if self.IdealHrodsum > 0:
                 temp = self.T_dhn_sp
                 heat_in_F = new_flow
                 if config == '2-pipe-dch':
                     self.sh_supply = self.sh_demand
+                    self.dhw_supply = dhw_pre
                 else:
                     self.heat_supply = self.heat_demand
             
             # mixing the hot water from the tank down, using the cold return line from the DHN to the required supply temperature
-            fhot, fcold, Tsup = self.tcvalve1.get_flows(temp, (self.T_dhn_sp - self.heat_dT), self.T_dhn_sp, heat_in_F, self.heat_dT) 
+            fhot, fcold, Tsup = self.tcvalve1.get_flows(temp, (self.T_dhn_sp - dT), self.T_dhn_sp, heat_in_F, dT) 
             
             helpers.set_nested_attr(self, f"tank_connections.{self.sup_tank}_T", temp) #not passed to tank, but to the visu for supporting calcs
             helpers.set_nested_attr(self, f"tank_connections.{self.sup_tank}_F", -fhot)
             helpers.set_nested_attr(self, f"tank_connections.{self.ret_tank}_F", fhot)
-            helpers.set_nested_attr(self, f"tank_connections.{self.ret_tank}_T", Tsup - self.heat_dT)
+            helpers.set_nested_attr(self, f"tank_connections.{self.ret_tank}_T", Tsup - dT)
 
             if config == '2-pipe':
                 self.dhw_supply, self.sh_supply = 0,0
@@ -837,6 +869,28 @@ class Controller():
                 "pred": lambda v: v > 0,
                 "msg": "'max_flow' must be a positive number when provided.",
             },
+            "dhn_dT_margin": {
+                "required": False,
+                "types": (int, float, np.number),
+                "pred": lambda v: v >= 0,
+                "msg": "'dhn_dT_margin' must be a number >= 0 when provided.",
+            },
+            "dhw_hx_dT": {
+                "required": False,
+                "types": (int, float, np.number),
+                "pred": lambda v: v >= 0,
+                "msg": "'dhw_hx_dT' must be a number >= 0 when provided.",
+            },
+            "T_cold_water": {
+                "required": False,
+                "types": (int, float, np.number),
+                "msg": "'T_cold_water' must be a number when provided.",
+            },
+            "T_dch_sp": {
+                "required": False,
+                "types": (int, float, np.number),
+                "msg": "'T_dch_sp' must be a number when provided.",
+            },
         }
 
         for key, rule in rules.items():
@@ -874,6 +928,13 @@ class Controller():
 
             if params.get("T_dhn_sp", None) is None:
                 hard_errors.append(f"{name}: 'T_dhn_sp' is required for '2-pipe' supply_config.")
+
+        if supply_config == "2-pipe-dch":
+            if params.get("supply_conn", None) is None or params.get("return_conn", None) is None:
+                hard_errors.append(f"{name}: 'supply_conn' and 'return_conn' are required for '2-pipe-dch' supply_config.")
+
+            if params.get("T_dch_sp", 50) <= params.get("T_cold_water", 10):
+                hard_errors.append(f"{name}: 'T_dch_sp' must be higher than 'T_cold_water'.")
 
         if supply_config == "3-pipe":
             # FIX: use 'return_conn' key (not 'ret_tank')
