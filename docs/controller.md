@@ -79,7 +79,7 @@ The following params must be set:
 | `dhw_Tdelta` | float | °C | `15` | Temperature difference between DHW supply and return. Used to compute DHW flow rate. In `2-pipe-dch` the spread of the DHW preheating on the network side. |
 | `T_dhw_sp` | float | °C | `65` | DHW supply temperature setpoint. Used by the ideal heating rod when `Ideal_hr_mode` is `"on"`. |
 | `heat_dT` | float | °C | `15` | Temperature difference between supply and return used to compute flow rate in `2-pipe` config. Not used in `2-pipe-dch` (spread comes from the heating curve). |
-| `dhn_dT_margin` | float | K | `5` | Added to the heating curve's supply and return temperature to get the DHN temperatures. Used in `2-pipe-dch` only. |
+| `dhn_dT_margin` | float | K | `5` | Added to the heating curve's supply and return temperature to get the DHN temperatures (substation HX, network losses). Used in `2-pipe-dch`, and for the SH circuit in `3-pipe` and `4-pipe`. |
 | `T_cold_water` | float | °C | `10` | Cold water temperature for the DHW preheating. Used in `2-pipe-dch` only. |
 | `T_dch_sp` | float | °C | `50` | Outlet temperature of the decentralized electric DHW heaters. Must be higher than `T_cold_water`. Used in `2-pipe-dch` only. |
 | `dhw_hx_dT` | float | K | `3` | Approach temperature of the DHW preheating heat exchanger in the substation. Used in `2-pipe-dch` only. |

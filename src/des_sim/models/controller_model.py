@@ -649,6 +649,7 @@ class Controller():
             sh_out = f"tank_connections.{self.sh_out}"
 
             Tsup, Tret = self.supply_temp(self.T_amb_24h_mean, self.heating_curve) #from heating curve
+            Tsup, Tret = Tsup + self.dhn_dT_margin, Tret + self.dhn_dT_margin # margin for substation HX and network losses
             self.heat_dT_sh = Tsup - Tret
 
             self.req_shTsup = Tsup # only for debugging
