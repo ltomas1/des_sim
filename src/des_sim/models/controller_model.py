@@ -303,14 +303,20 @@ class Controller():
             )
             sensor_key = f"sensor_{rod_layer}"
 
+            # Controller-side rod limit: 'T_max_ctrl' (optional) overrides 'T_max' and may be a number or
+            # {'ref': attr, 'offset': dT} like the generator setpoints (the tank model itself keeps the numeric 'T_max').
+            T_max = rod_cfg.get('T_max_ctrl', rod_cfg['T_max'])
+            if isinstance(T_max, dict):
+                T_max = helpers.get_nested_attr(self, T_max['ref']) + T_max.get('offset', 0)
+
             for tank in self.rod_tanks:
                 if tank not in self.tanks:
                     continue
                 tank_idx = self.tanks.index(tank)
                 if (rod_cfg.get('mode') == 'on'
-                        and self.tank_temps[tank][sensor_key] < rod_cfg['T_max']):
+                        and self.tank_temps[tank][sensor_key] < T_max):
                     demand = (self.tankLayer_mass * 4184
-                            * (rod_cfg['T_max'] - self.tank_temps[tank][sensor_key]))
+                            * (T_max - self.tank_temps[tank][sensor_key]))
                     setattr(self, f"hwt{tank_idx}_hr_1", demand)
 
         # ------------------------------------------Control strategies for the operation of heat pump in heating mode
