@@ -858,7 +858,7 @@ def _build_electrical_links(df: pd.DataFrame, *, input_df: pd.DataFrame, step_si
     if "Household_demand" in clone_df.columns:
         users["Household Electricity"] = clone_df["Household_demand"]
     elif "Electricity Demand [kW]" in input_df.columns:
-        users["Household Electricity"] = input_df["Electricity Demand [kW]"]*1000
+        users["Household Electricity"] = input_df["Electricity Demand [kW]"].reindex(clone_df.index, method="ffill") * 1000  # align 15-min profile to sim time steps
 
     if "HP_P_Required" in clone_df.columns:
         users["Heat Pump"] = clone_df["HP_P_Required"]
