@@ -87,6 +87,10 @@ class Controller():
         self.T_dhn_sp = params.get('T_dhn_sp', None)                # The temperature set point for the distribution, in 2-pipe and 2-pipe-dch setup
         self.heat_dT = params.get('heat_dT', 15)                    # The temperature difference in 2-pipe setup
         self.dhn_dT_margin = params.get('dhn_dT_margin', 5)        # Margin on the heating curve temps for the DHN in 2-pipe-dch (substation HX, network losses)
+        
+        # (battery released for the HP) until SOC <= battery_soc_min [%]
+        self.battery_soc_max = params.get('battery_soc_max', 99.5)  # Upper battery hysteresis parameter for 'battery_full' condition
+        self.battery_soc_min = params.get('battery_soc_min', 20)    # Lower battery hysteresis parameter for 'battery_full' condition
         self.T_cold_water = params.get('T_cold_water', 10)          # Cold water temp for the DHW preheating in 2-pipe-dch
         self.T_dch_sp = params.get('T_dch_sp', 50)                  # Outlet temp of the decentralized electric heater in 2-pipe-dch
         self.dhw_hx_dT = params.get('dhw_hx_dT', 3)                 # Approach temp of the DHW preheating HX in 2-pipe-dch
@@ -169,7 +173,7 @@ class Controller():
         
         self.timestamp = None
         self.hp_surplus = False
-        self.battery_full = False
+        self.battery_full = "False"
 
         self.HP3wv_out1_share = 1 #The share of the flow from the mixing valve going to output 1(tank 1)
 
@@ -268,14 +272,16 @@ class Controller():
                 self.hp_surplus = "False"
         # ------------------battery -----------------------------------------
 
+        # hysteresis: "True" from SOC >= battery_soc_max until SOC <= battery_soc_min, in between the state is kept
         if self.battery_soc is not None:
-            if self.battery_soc >= 99.5:
+            if self.battery_soc >= self.battery_soc_max:
                 self.battery_full = "True"
-            else:
+            elif self.battery_soc <= self.battery_soc_min:
                 self.battery_full = "False"
-        
+
+        # charge with the surplus after the HP (also while released, so PV is never cycled through the battery)
         battery_surplus = self.total_gen - (self.HP_P_Required or 0)
-        if battery_surplus > 0 and self.battery_full == "False":
+        if battery_surplus > 0 and self.battery_soc is not None and self.battery_soc < 100:
             self.charge_battery = battery_surplus
         else:
             self.charge_battery = 0
@@ -457,13 +463,12 @@ class Controller():
             self.hp_in_F = self.hp_on_fraction * self.hp_cond_m
             self.hp_out_F = -self.hp_on_fraction * self.hp_cond_m
 
-        # discharging the battery only when battery is full and HP is running
-        if self.battery_full == "True":
-            self.charge_battery = 0
-            if self.generators['hp_status'] == 'on':
-                self.discharge_battery = self.HP_P_Required
-            else:
-                self.discharge_battery = 0
+        # discharging only while the battery is released (hysteresis above) and the HP is running,
+        # and only the part of the HP power that is not covered by the surplus -> never charge and discharge at once
+        if self.battery_full == "True" and self.generators['hp_status'] == 'on':
+            self.discharge_battery = max(0, (self.HP_P_Required or 0) - max(0, self.total_gen))
+            if self.discharge_battery > 0:
+                self.charge_battery = 0
         else:
             self.discharge_battery = 0
 
@@ -621,6 +626,9 @@ class Controller():
                 demand = self.heat_demand
                 dT = self.heat_dT
                 heat_in_F = demand / (4184 * dT)
+                # reference only, so that generator setpoints can use {'ref': 'req_shTsup', 'offset': dT} also in 2-pipe
+                Tsup_curve, _ = self.supply_temp(self.T_amb_24h_mean, self.heating_curve)
+                self.req_shTsup = Tsup_curve + self.dhn_dT_margin
 
             heat_in_F = min(self.max_flow, max(0,heat_in_F))
             supplied = heat_in_F * 4184 * dT
@@ -887,6 +895,18 @@ class Controller():
                 "types": (int, float, np.number),
                 "pred": lambda v: v > 0,
                 "msg": "'max_flow' must be a positive number when provided.",
+            },
+            "battery_soc_min": {
+                "required": False,
+                "types": (int, float, np.number),
+                "pred": lambda v: 0 <= v < 100,
+                "msg": "'battery_soc_min' must be a number in [0, 100) when provided.",
+            },
+            "battery_soc_max": {
+                "required": False,
+                "types": (int, float, np.number),
+                "pred": lambda v: 0 < v <= 100,
+                "msg": "'battery_soc_max' must be a number in (0, 100] when provided.",
             },
             "dhn_dT_margin": {
                 "required": False,
