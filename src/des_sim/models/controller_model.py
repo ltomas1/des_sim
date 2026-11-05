@@ -307,7 +307,26 @@ class Controller():
                 int(rod_cfg['pos'] // layer_height),
                 self.params_hwt['n_layers'] - 1,
             )
-            sensor_key = f"sensor_{rod_layer}"
+
+            # Use the sensor closest to the rod. Sensor positions follow the tank model: evenly
+            # spaced at i*h with h = height/(n_sensors-1), the topmost one at height-1.
+            n_sensors = self.params_hwt['n_sensors']
+            height = self.params_hwt['height']
+            if n_sensors > 1:
+                h = height / (n_sensors - 1)
+                sensor_pos = [i * h for i in range(n_sensors - 1)] + [(n_sensors - 1) * h - 1]
+            else:
+                sensor_pos = [0]
+            sensor_idx = int(np.argmin([abs(p - rod_cfg['pos']) for p in sensor_pos]))
+            sensor_key = f"sensor_{sensor_idx}"
+
+            sensor_layer = min(int(sensor_pos[sensor_idx] // layer_height),
+                               self.params_hwt['n_layers'] - 1)
+            if sensor_layer != rod_layer:
+                warnings.warn(
+                    f"Heating rod hr_1 sits in layer {rod_layer}, but its closest sensor "
+                    f"({sensor_key}) sits in layer {sensor_layer}. The controller then sees a "
+                    f"different temperature than the tank model checks against T_max.")
 
             # Controller-side rod limit: 'T_max_ctrl' (optional) overrides 'T_max' and may be a number or
             # {'ref': attr, 'offset': dT} like the generator setpoints (the tank model itself keeps the numeric 'T_max').
@@ -321,8 +340,13 @@ class Controller():
                 tank_idx = self.tanks.index(tank)
                 if (rod_cfg.get('mode') == 'on'
                         and self.tank_temps[tank][sensor_key] < T_max):
+                    # Power [W] needed to bring the rod's layer up to T_max within one step.
                     demand = (self.tankLayer_mass * 4184
-                            * (T_max - self.tank_temps[tank][sensor_key]))
+                            * (T_max - self.tank_temps[tank][sensor_key])
+                            / self.step_size)
+                    # Round up to the next power stage, or the largest stage if demand exceeds all. 
+                    stages = sorted(rod_cfg['P_th_stages'])
+                    demand = min((s for s in stages if s >= demand), default=stages[-1])
                     setattr(self, f"hwt{tank_idx}_hr_1", demand)
 
         # ------------------------------------------Control strategies for the operation of heat pump in heating mode
