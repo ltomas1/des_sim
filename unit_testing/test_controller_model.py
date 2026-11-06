@@ -499,6 +499,68 @@ def test_generator_turn_on_temp_reference(T_amb, exp_hp):
 
     assert ctrl.generators["hp_status"] == exp_hp
 
+#---------------------- Minimum runtime / minimum off time ----------------------
+
+def _make_lock_controller(**params_overrides):
+    """4-pipe controller; HP turns on at tank1.sensor_2 <= 43 °C and off at >= 65 °C."""
+    params = make_controller_params()
+    params.update(params_overrides)
+    ctrl = Controller(params, warn=False)
+    ctrl.step_size = 900
+    ctrl.T_amb = 10.0
+    ctrl.HP_P_Required = 0.0
+    ctrl.hwt_mass = 20000
+    ctrl.battery_soc = 50.0                      # battery not full -> no add_conditions turn-on
+    ctrl.tank_temps["tank2"]["sensor_2"] = 80.0  # CHP / boiler stay off
+    return ctrl
+
+
+def _step_hp(ctrl, k, T_tank1):
+    ctrl.sh_demand = ctrl.dhw_demand = ctrl.heat_demand = 0.0
+    ctrl.tank_temps["tank1"]["sensor_2"] = T_tank1
+    ctrl.step(k * ctrl.step_size)
+    return ctrl.generators["hp_status"]
+
+
+def test_min_runtime_keeps_hp_on():
+    """min_runtime 2700 s = 3 steps: the HP ignores the turn-off temperature in
+    the 2nd and 3rd step and turns off in the 4th. Turn-on exactly at the
+    setpoint gives demand 0, which the HP model would skip, so the held HP
+    requests 1 W instead."""
+    ctrl = _make_lock_controller(min_runtime={"hp": 2700})
+    assert _step_hp(ctrl, 0, 43.0) == "on"
+    assert ctrl.generators["hp_demand"] == 0
+    for k in (1, 2):
+        assert _step_hp(ctrl, k, 70.0) == "on", f"step {k}: min runtime not respected"
+        assert ctrl.generators["hp_demand"] == 1
+    assert _step_hp(ctrl, 3, 70.0) == "off"
+    assert ctrl.generators["hp_demand"] == 0
+
+
+def test_min_offtime_keeps_hp_off():
+    """min_offtime 2700 s: after turning off, the HP ignores the turn-on
+    temperature and the battery override for 2 more steps, without demand."""
+    ctrl = _make_lock_controller(min_offtime={"hp": 2700})
+    assert _step_hp(ctrl, 0, 40.0) == "on"     # first turn-on is not blocked
+    assert _step_hp(ctrl, 1, 70.0) == "off"
+    ctrl.battery_soc = 99.6                    # battery override would turn the HP on
+    for k in (2, 3):
+        assert _step_hp(ctrl, k, 40.0) == "off", f"step {k}: min off time not respected"
+        assert ctrl.generators["hp_demand"] == 0
+    assert _step_hp(ctrl, 4, 40.0) == "on"
+
+
+@pytest.mark.parametrize("key,value,match", [
+    ("min_runtime", {"hp": -1}, "min_runtime"),
+    ("min_offtime", {"heatpump": 3600}, "unknown generators"),
+])
+def test_invalid_min_times_raise(key, value, match):
+    params = make_controller_params()
+    params[key] = value
+    with pytest.raises(IncompleteConfigError, match=match):
+        Controller(params, warn=False)
+
+
 def test_3pipe_two_hop_cascade_balancer():
     """3-pipe with DHW demand creates a deficit at tank2 (the DHW return
     goes back to tank0, not tank2). The cascade chain

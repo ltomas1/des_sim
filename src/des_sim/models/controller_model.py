@@ -56,6 +56,11 @@ class Controller():
         * **operation_mode**: The operation mode of the heating system, either 'heating' or 'cooling'
         * **control_strategy**: The control strategy to be used for the heat pump operation. Currently, two
           strategies have been implemented ('1' & '2')
+        * **min_runtime** (optional): Minimum runtime per generator in s, e.g. {'hp': 3600}. Once on, the generator
+          ignores turn-off conditions until it has run this long.
+        * **min_offtime** (optional): Minimum off time per generator in s, e.g. {'hp': 1800}. Once off, the generator
+          ignores turn-on conditions until it has been off this long (not applied before its first turn-on).
+          Both are counted in controller steps, i.e. effectively rounded up to a multiple of step_size.
 
         """
         
@@ -102,11 +107,16 @@ class Controller():
         self.tank_setup = params.get('TankbalanceSetup', None)      # The tank connections in the system
 
         self.control_logic = params.get('logic', None) # the control logic dict
-        
+
+        # Minimum runtime / minimum off time per generator [s] counted in whole controller steps 
+        self.min_runtime = params.get('min_runtime', {}) or {}
+        self.min_offtime = params.get('min_offtime', {}) or {}
+
         # --------------------------------Initialising attributes----------------------------------------------
-        
+
+        # uptime / downtime [s]: 0 means "never switched yet" (start of the simulation)
         self.generators = {
-            f'{gen}_{suffix}' : init for gen in self.gens for suffix, init in zip(['status', 'demand', 'supply', 'uptime'], ['off', 0, 0, 0])
+            f'{gen}_{suffix}' : init for gen in self.gens for suffix, init in zip(['status', 'demand', 'supply', 'uptime', 'downtime'], ['off', 0, 0, 0, 0])
         }
         self.tanks = [f"tank{i}" for i in range(0,self.no_tanks)]
         
@@ -196,9 +206,7 @@ class Controller():
         - Calculates the balancing flows between multiple tanks if applicable.
         - Calculates the power mode for the inbuilt heating rods in tanks(if applicable).
         - Calculates the power of the ideal heater, in case of supply deficits.
-
-        Next steps:
-        - Generator minimum runtime
+        - Keeps generators on for at least `min_runtime` and off for at least `min_offtime` (per generator, in s).
         """
         # tqdm.write(f'controller step run at time:{time}')
         
@@ -381,19 +389,38 @@ class Controller():
                 
                 logic = self.control_logic
 
-                # could move these methods to __init__, but would decrease readability, with very little to no performance impact.
+                # Min runtime / min off time locks, based on the status at the START of this step
+                locked_on = {
+                    g for g in self.gens
+                    if self.generators[f'{g}_status'] == 'on'
+                    and self.generators[f'{g}_uptime'] < self.min_runtime.get(g, 0)
+                }
+                locked_off = {
+                    g for g in self.gens
+                    if self.generators[f'{g}_status'] == 'off'
+                    and 0 < self.generators[f'{g}_downtime'] < self.min_offtime.get(g, 0)
+                }
+
                 def turn_on():
                     '''
                     Turns on the generator by setting the appropriate status and demand values.
+                    Does nothing while the minimum off time of the generator is not reached.
+                    Returns True if the generator was turned on.
                     '''
+                    if gen in locked_off:
+                        return False
                     self.generators[f'{gen}_status'] = 'on'
                     self.generators[f'{gen}_demand'] = self.hwt_mass * 4184 * (temp_sp_low - self.tank_temps[tank_id][tank_layer]) / self.step_size
                     if self.hwt_mass == 0 or self.hwt_mass is None:
                         warnings.warn("HWT mass is zero or None, cannot calculate generator demand accurately.")
+                    return True
                 def turn_off():
                     '''
                     Turns off the generator by setting the appropriate status and demand values.
+                    Does nothing while the minimum runtime of the generator is not reached.
                     '''
+                    if gen in locked_on:
+                        return
                     self.generators[f'{gen}_status'] = 'off'
                     self.generators[f'{gen}_demand'] = 0
 
@@ -460,15 +487,15 @@ class Controller():
                             temp_sp_low = self.T_dhw_sp # as default set point temperature
                             tank_id = f'tank{len(self.tanks)-1}' #default to last tank
                             tank_layer = 'sensor_2' #default to top layer
-                            turn_on()
-                            self.generators[f'{gen}_demand'] = 1 # W
+                            if turn_on():
+                                self.generators[f'{gen}_demand'] = 1 # W
                     else:
                         # Turn on logic
                         if self.tank_temps[tank_id][tank_layer] <= temp_sp_low:
                             turn_on()
                         elif check_add_conditions(add_conditions, 'turn_on'): # this can overwrite the previous temp setpoints
-                            turn_on()
-                            self.generators[f'{gen}_demand'] = 1 # W
+                            if turn_on():
+                                self.generators[f'{gen}_demand'] = 1 # W
                                     
                     if turn_off_tank_id is None and turn_off_tank_layer is None: # if no tank temp based setpoint defined
                         if check_add_conditions(add_conditions, 'turn_off'):
@@ -480,7 +507,25 @@ class Controller():
                         elif check_add_conditions(add_conditions, 'turn_off'):
                             turn_off()
 
-            
+                # A generator held on by its minimum runtime keeps the demand of its last turn-on. If that was
+                # 0 (sensor exactly at the setpoint), request 1 W so the generator model does not skip the step.
+                for g in locked_on:
+                    if self.generators[f'{g}_demand'] <= 0:
+                        self.generators[f'{g}_demand'] = 1 # W
+
+        # ---------------------- Runtime / off time counters (min_runtime, min_offtime) ----------------------
+        for gen in self.gens:
+            for lim_name, lim in (('min_runtime', self.min_runtime.get(gen, 0)), ('min_offtime', self.min_offtime.get(gen, 0))):
+                if lim and lim % self.step_size:
+                    warnings.warn(f"{lim_name} of '{gen}' ({lim} s) is not a multiple of step_size ({self.step_size} s); "
+                                  f"it acts like {-(-lim // self.step_size) * self.step_size} s.")
+            if self.generators[f'{gen}_status'] == 'on':
+                self.generators[f'{gen}_uptime'] += self.step_size
+                self.generators[f'{gen}_downtime'] = 0
+            else:
+                self.generators[f'{gen}_downtime'] += self.step_size
+                self.generators[f'{gen}_uptime'] = 0
+
         # Adjusting the mass flow rates for hot water tank in the heat pump circuit, when heat pump operates for only
         # a fraction of the time step
         if self.hp_on_fraction is not None and self.hp_cond_m is not None:
@@ -954,6 +999,20 @@ class Controller():
                 "types": (int, float, np.number),
                 "msg": "'T_dch_sp' must be a number when provided.",
             },
+            "min_runtime": {
+                "required": False,
+                "types": (dict,),
+                "pred": lambda v: all(isinstance(t, (int, float, np.number)) and not isinstance(t, bool) and t >= 0
+                                      for t in v.values()),
+                "msg": "'min_runtime' must be a dict like {'hp': 3600} with times in s >= 0 when provided.",
+            },
+            "min_offtime": {
+                "required": False,
+                "types": (dict,),
+                "pred": lambda v: all(isinstance(t, (int, float, np.number)) and not isinstance(t, bool) and t >= 0
+                                      for t in v.values()),
+                "msg": "'min_offtime' must be a dict like {'hp': 1800} with times in s >= 0 when provided.",
+            },
         }
 
         for key, rule in rules.items():
@@ -1008,6 +1067,13 @@ class Controller():
             if params.get("sh_out", None) is None or params.get("dhw_out", None) is None or params.get("sh_ret", None) is None or params.get("dhw_ret", None) is None:
                 hard_errors.append(f"{name}: 'sh_out', 'dhw_out', 'sh_ret' and 'dhw_ret' are required for '4-pipe' supply_config.")
         
+        for key in ("min_runtime", "min_offtime"):
+            lims = params.get(key)
+            if isinstance(lims, dict) and isinstance(params.get("gens"), (list, tuple, np.ndarray)):
+                unknown = [g for g in lims if g not in params["gens"]]
+                if unknown:
+                    hard_errors.append(f"{name}: '{key}' references unknown generators {unknown}; 'gens' is {list(params['gens'])}.")
+
         if rod_tanks is not None and isinstance(n_tanks, int):
             valid_tanks = {f"tank{i}" for i in range(n_tanks)}
             invalid = [t for t in rod_tanks if t not in valid_tanks]
