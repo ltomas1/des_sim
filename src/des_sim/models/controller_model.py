@@ -99,6 +99,7 @@ class Controller():
         self.T_cold_water = params.get('T_cold_water', 10)          # Cold water temp for the DHW preheating in 2-pipe-dch
         self.T_dch_sp = params.get('T_dch_sp', 50)                  # Outlet temp of the decentralized electric heater in 2-pipe-dch
         self.dhw_hx_dT = params.get('dhw_hx_dT', 3)                 # Approach temp of the DHW preheating HX in 2-pipe-dch
+        self.T_ret_min = params.get('T_ret_min', 24)                # min. DHN return temp in 2-pipe-dch (implicit network bypass), cf. Yang & Svendsen 2017
         self.params_hwt = params.get('tank')
         self.max_flow = params.get('max_flow', 20)                  # The max flow rate permissible in one step.
         
@@ -134,6 +135,8 @@ class Controller():
         # other attrs---------------------
         self.req_shTsup = None # ONLY for debugging, to see the required supply temp for SH circuit.
         self.T_dhw_pre = None               # DHW temp after preheating by the DHN in 2-pipe-dch (in °C)
+        self.bypass_F = 0                   # Implicit network bypass flow in 2-pipe-dch (in kg/s)
+        self._bypass_warned = False         # warn only once if T_dhn_sp <= T_ret_min
 
         self.T_amb = None                   # The ambient air temperature (in °C)
         self.heat_source_T = None           # The temperature of source for the heat pump (in °C)
@@ -691,6 +694,18 @@ class Controller():
                 demand = self.sh_demand + dhw_pre
                 heat_in_F = sh_F + dhw_F
                 dT = demand / (4184 * heat_in_F) if heat_in_F > 0 else self.heat_dT_sh # spread of the mixed SH + DHW return
+
+                # implicit network bypass: supply water mixes into the return, keeps it >= T_ret_min (same heat, more flow)
+                T_ret_load = self.T_dhn_sp - dT
+                self.bypass_F = 0
+                if heat_in_F > 0 and T_ret_load < self.T_ret_min:
+                    if self.T_dhn_sp > self.T_ret_min:
+                        self.bypass_F = heat_in_F * (self.T_ret_min - T_ret_load) / (self.T_dhn_sp - self.T_ret_min)
+                        heat_in_F = heat_in_F + self.bypass_F
+                        dT = self.T_dhn_sp - self.T_ret_min
+                    elif not self._bypass_warned:
+                        warnings.warn(f"T_dhn_sp ({self.T_dhn_sp} °C) <= T_ret_min ({self.T_ret_min} °C): no network bypass applied.")
+                        self._bypass_warned = True
             else:
                 demand = self.heat_demand
                 dT = self.heat_dT
@@ -998,6 +1013,11 @@ class Controller():
                 "required": False,
                 "types": (int, float, np.number),
                 "msg": "'T_dch_sp' must be a number when provided.",
+            },
+            "T_ret_min": {
+                "required": False,
+                "types": (int, float, np.number),
+                "msg": "'T_ret_min' must be a number when provided.",
             },
             "min_runtime": {
                 "required": False,
