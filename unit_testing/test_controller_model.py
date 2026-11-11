@@ -254,8 +254,80 @@ def test_2pipe_dch_above_heating_limit_only_preheats_dhw():
     assert ctrl.sh_supply == 0
     assert ctrl.dhw_supply == pytest.approx(0.3 * 5_000.0, abs=0.1)
     assert ctrl.dch_power == pytest.approx(0.7 * 5_000.0 / 0.98, abs=0.1)
-    # preheat return: max(25 - 15, 10 + 3) = 13 °C
+    # preheat return max(25 - 15, 10 + 3) = 13 °C is lifted to T_ret_min (24 °C) by the network bypass
+    assert ctrl.tank_connections["tank0"]["heat_in_T"] == pytest.approx(24.0)
+    assert ctrl.bypass_F > 0
+
+
+def test_2pipe_dch_bypass_keeps_heat_and_raises_flow():
+    """
+    Bypass only changes flow and return temp, not the delivered heat:
+        load flow  F_load = dhw_pre / (cp * (25 - 13))
+        bypass     F_bp   = F_load * (24 - 13) / (25 - 24)
+        F_load * (25 - 13) == (F_load + F_bp) * (25 - 24)
+    """
+    CP = 4184
+    ctrl = make_controller(config="2-pipe-dch", T_amb=20.0)
+    ctrl.dhw_demand = 5.0
+    ctrl.tank_connections["tank2"]["heat_out2_T"] = 80.0
+
+    ctrl.step(0)
+
+    dhw_pre = 0.3 * 5_000.0
+    F_load = dhw_pre / (CP * (25.0 - 13.0))
+    assert ctrl.bypass_F == pytest.approx(F_load * 11.0, rel=1e-9)
+    assert ctrl.IdealHrodsum == 0
+
+    # tank side: hot flow from 80 °C down to the 24 °C return carries the same heat
+    fhot = -ctrl.tank_connections["tank2"]["heat_out2_F"]
+    ret_T = ctrl.tank_connections["tank0"]["heat_in_T"]
+    assert fhot * CP * (80.0 - ret_T) == pytest.approx(dhw_pre, rel=1e-6)
+    assert ctrl.dhw_supply == pytest.approx(dhw_pre, abs=0.1)
+
+
+def test_2pipe_dch_no_bypass_when_return_above_T_ret_min():
+    """With T_ret_min below the load return (13 °C) nothing changes."""
+    ctrl = make_controller(config="2-pipe-dch", T_amb=20.0, T_ret_min=10.0)
+    ctrl.dhw_demand = 5.0
+    ctrl.tank_connections["tank2"]["heat_out2_T"] = 80.0
+
+    ctrl.step(0)
+
+    assert ctrl.bypass_F == 0
     assert ctrl.tank_connections["tank0"]["heat_in_T"] == pytest.approx(13.0)
+
+
+def test_2pipe_dch_no_bypass_and_warning_when_T_dhn_sp_below_T_ret_min():
+    """T_dhn_sp (25 °C) <= T_ret_min: no bypass, warn once."""
+    ctrl = make_controller(config="2-pipe-dch", T_amb=20.0, T_ret_min=30.0)
+    ctrl.dhw_demand = 5.0
+    ctrl.tank_connections["tank2"]["heat_out2_T"] = 80.0
+
+    with pytest.warns(UserWarning, match="T_ret_min"):
+        ctrl.step(0)
+
+    assert ctrl.bypass_F == 0
+    assert ctrl.tank_connections["tank0"]["heat_in_T"] == pytest.approx(13.0)
+
+
+def test_invalid_T_ret_min_raises():
+    """T_ret_min must be a number when provided."""
+    params = make_controller_params(config="2-pipe-dch")
+    params["T_ret_min"] = "warm"
+
+    with pytest.raises(IncompleteConfigError, match="T_ret_min"):
+        Controller(params, warn=False)
+
+
+def test_2pipe_has_no_bypass():
+    """2-pipe is not affected by T_ret_min."""
+    ctrl = make_controller(config="2-pipe", heat_demand=15.0)
+    ctrl.tank_connections["tank2"]["heat_out2_T"] = 80.0
+
+    ctrl.step(0)
+
+    assert ctrl.bypass_F == 0
+    assert ctrl.tank_connections["tank0"]["heat_in_T"] == pytest.approx(67.0 - 15.0)
 
 def test_3pipe_energy_balance_steady_state_multistep():
     """
