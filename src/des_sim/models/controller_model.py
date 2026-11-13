@@ -108,6 +108,7 @@ class Controller():
         self.tank_setup = params.get('TankbalanceSetup', None)      # The tank connections in the system
 
         self.control_logic = params.get('logic', None) # the control logic dict
+        self.hp3wv_summer = params.get('hp3wv_summer', True)  # HP 3-way valve: in summer (Jun-Aug) all HP flow to the last tank
 
         # Minimum runtime / minimum off time per generator [s] counted in whole controller steps 
         self.min_runtime = params.get('min_runtime', {}) or {}
@@ -131,6 +132,19 @@ class Controller():
         self.tank_temps = {
             tank : {sensor : 0 for sensor in self.sensors} for tank in self.tanks
             }
+
+        # Sensor in the layer of each connection, used as donor temperature for the balancing flows.
+        # A port only reports its layer temperature while it is an outlet; as an inlet it reports the given inflow
+        # temperature, which is stale for the first step after a flow reversal.
+        _H, _ns, _nl = params['tank']['height'], params['tank']['n_sensors'], params['tank']['n_layers']
+        _spos = [i * _H / (_ns - 1) for i in range(_ns - 1)] + [_H - 1] if _ns > 1 else [0]
+        _layer = lambda pos: min(int(pos // (_H / _nl)), _nl - 1)
+        self._port_sensor = {}
+        for _port, _cfg in params['tank']['connections'].items():
+            _idx = int(np.argmin([abs(sp - _cfg['pos']) for sp in _spos]))
+            if _layer(_spos[_idx]) != _layer(_cfg['pos']):
+                warnings.warn(f"Connection '{_port}' and its closest sensor sensor_{_idx} sit in different layers.")
+            self._port_sensor[_port] = f'sensor_{_idx}'
         
         # other attrs---------------------
         self.req_shTsup = None # ONLY for debugging, to see the required supply temp for SH circuit.
@@ -261,7 +275,7 @@ class Controller():
         self.T_amb_24h_mean = np.mean(self.T_amb_24h)
 
         # ---------------------HP charge tank, 3 way valve--------------------------------------
-        if self.season == 'summer':
+        if self.season == 'summer' and self.hp3wv_summer:
             self.HP3wv_out1_share = 0 # all to tank 2(dhw tank)
         else:
             self.HP3wv_out1_share = 1 # to tank tank1 (middle, SH)
@@ -466,6 +480,11 @@ class Controller():
                 for gen_, cond in logic.items():
                     #gen_ will be the exact key in the dict, with the dhw, sh suffix and such.
 
+                    # optional 'active': {attr: [op, value]}; the rule is only evaluated while the condition holds,
+                    # e.g. {'HP3wv_out1_share': ['==', 0]} for a summer rule of the HP (valve to the last tank)
+                    if cond.get('active') and not check_add_conditions({'active': cond['active']}, 'active'):
+                        continue
+
                     turn_on_cfg = cond.get('turn_on', {})
                     tank_id = turn_on_cfg.get('tank')
                     tank_layer = turn_on_cfg.get('layer')
@@ -609,7 +628,12 @@ class Controller():
                         continue
 
                     # Apply the transfer and keep residuals in sync
-                    self.tank_connections[recv_tank][f'{recv_port}_T'] = self.tank_connections[donor_tank][f'{donor_port}_T']
+                    T_donor = self.tank_temps[donor_tank][self._port_sensor[donor_port]]
+                    if T_donor == 0:  # sensor not connected to the controller (initial value 0)
+                        warnings.warn(f"{donor_tank}.{self._port_sensor[donor_port]} not connected to the controller, "
+                                      f"balancing flow uses the port temperature of {donor_tank}.{donor_port}.")
+                        T_donor = self.tank_connections[donor_tank][f'{donor_port}_T']
+                    self.tank_connections[recv_tank][f'{recv_port}_T'] = T_donor
                     self.tank_connections[recv_tank][f'{recv_port}_F'] += flow
                     self.tank_connections[donor_tank][f'{donor_port}_F'] -= flow
                     residuals[donor_tank] -= flow
